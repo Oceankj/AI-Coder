@@ -8,7 +8,6 @@ from functools import partial
 from pathlib import Path
 from typing import Literal, TypedDict
 
-from langchain_core.exceptions import OutputParserException
 from langgraph.graph import END, START, StateGraph
 from langgraph.types import Command
 
@@ -27,7 +26,6 @@ from ai_coder.workspaces.environment import (
     PackageInstallError, PackageRequested, missing_npm_package, install_approved_packages,
 )
 from ai_coder.workspaces.permissions import authorize_read, authorize_write, can_read, is_test_file
-from ai_coder.workspaces.service import InvalidPathError, resolve_project_path
 
 
 Route = Literal["tests", "code", "advance", "pause"]
@@ -121,20 +119,47 @@ class TDDRun:
 
     async def write_tests(self, state):
         feature = state["features"][state["index"]]
-        groups = [[path] for path in feature["testFiles"]]
+        paths = feature["testFiles"]
+        execution = state.get("execution") or {}
+        if execution.get("outcome") == "failed" and execution.get("testFile") in paths:
+            paths = [execution["testFile"]]
+        groups = [[path] for path in paths]
         await self.generate_files(state, "tests", AgentRole.TESTER, groups, Tester(self.runtime).write_cases)
 
     async def check(self, state, phase: Phase):
         self.storage.update_run(self.ctx, active_role=None)
-        check = await run_checks(self.storage, self.ctx)
-        self.storage.record_checks(self.ctx, check, feature_number=state["index"] + 1, phase=phase)
+        feature = state["features"][state["index"]]
+        passed_files = []
+        for path in feature["testFiles"]:
+            check = await run_checks(
+                self.storage, self.ctx, test_file=path, implementation_files=feature["implementationFiles"],
+            )
+            self.storage.record_checks(self.ctx, check, feature_number=state["index"] + 1, phase=phase)
+            if check.outcome == "failed":
+                break
+            passed_files.append(path)
         result = check.to_json()
+        result["passedTestFiles"] = passed_files
         result["log"] = check.log if len(check.log) <= 4000 else check.log[:500] + "\n…\n" + check.log[-3500:]
         if check.outcome == "failed":
             package = missing_npm_package(result["log"])
             if package:
                 raise PackageRequested(package)
         return {"execution": result}
+
+    async def check_regression(self, state):
+        suite = await run_checks(self.storage, self.ctx)
+        self.storage.record_checks(self.ctx, suite, feature_number=state["index"] + 1, phase="Regression")
+        if suite.outcome == "failed":
+            failure = next((line.strip() for line in suite.log.splitlines()
+                            if line.lstrip().startswith("not ok ")), suite.outcome)
+            location = re.search(r"^\s*location: (.+)$", suite.log, re.MULTILINE)
+            if location:
+                failure += " at " + location.group(1)
+            raise WorkflowBlock(
+                f"Project regression check {suite.id} failed after the feature tests passed. "
+                f"Resolve the suite failure and retry. {failure[:500]}"
+            )
 
     @staticmethod
     def route_assessment(assessment: Assessment, state: State, phase: Phase) -> tuple[Route, Assessment]:
@@ -164,26 +189,28 @@ class TDDRun:
 
     def missing_implementation(self, state):
         """Identify an absent project module without confusing it with a missing npm package."""
-        log = state["execution"].get("log", "")
-        missing = re.search(r"Cannot find module ['\"](\./[^'\"]+)['\"]", log)
-        if not missing:
-            missing = re.search(
-                r"Cannot find module ['\"](/[^'\"]+\.(?:js|cjs|mjs))['\"]", log,
-            )
+        check = state["execution"]
+        log = check.get("log", "")
+        missing = re.search(r"Cannot find module ['\"]((?:\.\.?/|/)[^'\"]+)['\"]", log)
         if not missing:
             return None
-        project_root = self.storage.project_dir(self.ctx).resolve()
-        missing_path = missing.group(1)
+        root = self.storage.project_dir(self.ctx).resolve()
+        # CommonJS resolves relative to the importing file, which may itself be
+        # an implementation module. ESM diagnostics usually give an absolute path.
+        importer = re.search(r"Require stack:\s*- ([^\n]+)", log)
+        source = importer.group(1).strip() if importer else check.get("testFile")
+        directory = (root / source).parent if source else root
         try:
-            project_path = (Path(missing_path).relative_to(project_root).as_posix()
-                            if missing_path.startswith("/") else missing_path.removeprefix("./"))
-            target = resolve_project_path(project_root, project_path)
-        except (ValueError, InvalidPathError):
+            target = (directory / missing.group(1)).resolve()
+            project_path = target.relative_to(root).as_posix()
+        except (OSError, ValueError):
             return None
-        named_modules = {name.removeprefix("./") for name in re.findall(r"[\w./-]+\.(?:js|cjs|mjs)\b", state["spec"])}
+        planned = state["features"][state["index"]].get("implementationFiles")
+        if planned is None:  # Historical feature records only named modules in the spec.
+            planned = [name.removeprefix("./") for name in re.findall(r"[\w./-]+\.(?:js|cjs|mjs)\b", state["spec"])]
         if (not target.exists() and not is_test_file(project_path)
                 and not project_path.startswith("node_modules/")
-                and (not named_modules or project_path in named_modules)):
+                and (not planned or project_path in planned)):
             return project_path
         return None
 
@@ -191,7 +218,18 @@ class TDDRun:
         check = state["execution"]
         missing = self.missing_implementation(state) if check["outcome"] == "failed" and not check["timedOut"] else None
         syntax = re.search(r"\[runChecks\] Syntax error in (test|implementation) file: ([^\n]+)", check.get("log", ""))
-        if syntax:
+        if check.get("testFile") and check["exitCode"] == 0 and check["passed"] == 0:
+            assessment = Assessment(
+                decision=Decision.TEST_INVALID, reason=f"No test passed in {check['testFile']}.",
+            )
+        elif syntax and check.get("testFile") and syntax.group(2) not in {
+            check["testFile"], *state["features"][state["index"]]["implementationFiles"],
+        }:
+            assessment = Assessment(
+                decision=Decision.BLOCKED,
+                reason=f"Syntax error in {syntax.group(2)} is outside this repair's planned targets.",
+            )
+        elif syntax:
             assessment = Assessment(
                 decision=(Decision.TEST_INVALID if syntax.group(1) == "test" else
                           Decision.EXPECTED_FAILURE if phase == "Red" else Decision.IMPLEMENTATION_DEFECT),
@@ -203,15 +241,21 @@ class TDDRun:
                 reason=f"The required implementation module {missing} has not been created.",
             )
         else:
+            task = {**self.feature_input(state), "execution": check, "clarification": state.get("clarification")}
+            if path := check.get("testFile"):
+                files = FileTools(ToolScope(self.storage, self.ctx, AgentRole.TESTER))
+                content = files.read_file(path)
+                task["test"] = {"path": path, "content": content[:MAX_FILE_CONTEXT_CHARS]}
+                if len(content) > MAX_FILE_CONTEXT_CHARS:
+                    task["test"]["truncated"] = True
             assessment = await Tester(self.runtime).assess_execution(
-                {**self.feature_input(state), "execution": check,
-                 "clarification": state.get("clarification")},
+                task,
                 phase=phase, task_record=self.task_record(state),
             )
         route, assessment = self.route_assessment(assessment, state, phase)
         # A failed test hook can be an incomplete test setup. Give the Tester
         # one chance to repair it; an ordinary requirement blocker still pauses.
-        if (phase == "Red" and route == "pause"
+        if (phase == "Red" and route == "pause" and not syntax
                 and assessment.decision == Decision.BLOCKED
                 and state["execution"]["outcome"] == "failed"
                 and not state["execution"]["timedOut"]
@@ -311,10 +355,10 @@ class TDDRun:
         if execution := state.get("execution"):
             task["execution"] = {
                 key: execution[key] for key in
-                ("command", "outcome", "exitCode", "timedOut", "passed", "failed", "log")
+                ("testFile", "passedTestFiles", "command", "outcome", "exitCode", "timedOut", "passed", "failed", "log")
                 if key in execution
             }
-        if role == AgentRole.TESTER and state.get("assessment"):
+        if state.get("assessment"):
             task["assessment"] = state["assessment"]
         if state.get("clarification"):
             task["clarification"] = state["clarification"]
@@ -413,7 +457,7 @@ class TDDRun:
         # Existing continuations stored the phase in the substep name.
         if step in {"red", "red_review"}:
             phase = "Red"
-        elif step in {"green", "diagnose"}:
+        elif step in {"green", "diagnose", "regression"}:
             phase = "Green"
         else:
             phase = state["phase"]
@@ -433,13 +477,15 @@ class TDDRun:
             await self.pause({**state, **result})
             return Command(goto=END)
         if route == "advance":
+            # On retry, verify the current files again before running the suite.
+            await self.run_step("regression", checked, self.check_regression)
             return Command(update={**result, "resume_node": "advance"}, goto="plan")
         return Command(update={**result, "resume_node": ""}, goto=route)
 
     @staticmethod
     def resume_at(state):
         step = state.get("resume_node", "plan")
-        if step in {"red", "green", "red_review", "diagnose"}:
+        if step in {"red", "green", "red_review", "diagnose", "regression"}:
             return "verify"
         if step in {"tests", "code"}:
             return step
@@ -456,16 +502,28 @@ class TDDRun:
         graph.add_edge("code", "verify")
         return graph.compile()
 
+    def initial_state(self):
+        saved = self.run_record().continuation or {}
+        state = {"index": 0, "resume_node": "plan", **saved}
+        step = state["resume_node"]
+        if step in {"environment_gate", "architecture", "environment", "environment_fix"}:
+            step = state.get("environment_return") or "tests"
+        pending = (state.get("features") or [])[state["index"]:]
+        evidence = state.get("execution") or {}
+        if needs_file_plan(pending):
+            step = "plan"
+        elif pending and not evidence.get("testFile"):
+            # Older suite-only evidence cannot justify a scoped repair or advance.
+            if step in {"red_review", "diagnose", "advance"} or (evidence and step in {"tests", "code"}):
+                green = step in {"diagnose", "advance"} or state.get("phase") == "Green"
+                step = "green" if green else "red"
+                state["file_index"] = 0
+        state["resume_node"] = step
+        return state
+
     async def execute(self):
         graph = self.build_graph()
-        saved = self.run_record().continuation or {}
-        initial = {"index": 0, "resume_node": "plan", **saved}
-        if initial["resume_node"] in {"environment_gate", "architecture", "environment", "environment_fix"}:
-            initial["resume_node"] = initial.get("environment_return") or "tests"
-        features = initial.get("features") or []
-        index = initial["index"]
-        if needs_file_plan(features[index:]):
-            initial["resume_node"] = "plan"
+        initial = self.initial_state()
         self.storage.update_run(self.ctx, status="running", error=None)
         result = initial
         graph_step_budget = self.settings.max_features + self.settings.max_repairs + 3
@@ -500,12 +558,8 @@ class TDDRun:
             )
         except PackageInstallError as error:
             await self.pause(initial, retry_node=initial["resume_node"], reason=str(error))
-        except (WorkflowBlock, AgentExecutionError, AgentBudgetExceeded, OutputParserException) as error:
-            reason = (
-                str(error)
-                if isinstance(error, (WorkflowBlock, AgentExecutionError, AgentBudgetExceeded))
-                else "The agent returned an invalid structured response."
-            )
+        except (WorkflowBlock, AgentExecutionError, AgentBudgetExceeded) as error:
+            reason = str(error)
             checkpoint = self.checkpoint or result
             await self.pause(checkpoint, reason=reason, retry_node=checkpoint.get("resume_node"))
         except LLMError as error:

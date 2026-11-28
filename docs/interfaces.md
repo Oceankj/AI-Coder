@@ -281,17 +281,17 @@ to the workspace's `project/` folder and follows the
 | `listFiles` | `directory` string (default `"."`, the whole project) | `{"files": [{path, size}]}`, sorted by path; `size` in bytes; symlinks are skipped | Invalid `directory` |
 | `readFile` | `path` string | The file's text | Invalid path, role not allowed, file missing, larger than 200,000 bytes, or not UTF-8 |
 | `writeFile` | `path` string, `content` string | Text `Wrote <path> (<bytes> bytes).` Creates missing folders and replaces the whole file | Invalid path, role not allowed, content larger than 200,000 bytes, or the path is a folder |
-| `runChecks` | none | `{outcome, passed, failed, exitCode, timedOut, log}`: `outcome` is `"passed"` or `"failed"`, `exitCode` is `null` after a timeout, `log` is the last 4,000 characters of the output. The same execution is appended to `checks.json` (with the last 20,000 characters) | Role is not the Tester, no `*.test.js` file exists, or Node.js is missing |
+| `runChecks` | optional `path` naming one existing project test file | `{testFile, outcome, passed, failed, exitCode, timedOut, log}`: `outcome` is `"passed"` or `"failed"`, `exitCode` is `null` after a timeout, `log` is the last 4,000 characters of the output. The same execution is appended to `checks.json` (with the last 20,000 characters) | Role is not the Tester, no `*.test.js` file exists, or Node.js is missing |
 
 LangGraph records agent results directly in storage. `failed` in `runChecks` counts failed and cancelled tests.
 
 ### `runChecks` command
 
-The agent cannot change the command:
+With a path, the runner executes that file directly. Registered `node:test` cases emit TAP. A file with zero passing cases cannot pass verification. Omitting the path runs the project suite.
 
 ```text
-node --permission --allow-fs-read=<project> --allow-fs-write=<project>
-     --test --test-isolation=none --test-reporter=tap "**/*.test.js"
+node --permission --allow-fs-read=<project> --test-reporter=tap ./path/to/example.test.js
+node --permission --allow-fs-read=<project> --test --test-isolation=none --test-reporter=tap "**/*.test.js"
 ```
 
 - Only `*.test.js` files run, not other names `node --test` accepts by default

@@ -8,6 +8,8 @@ from __future__ import annotations
 import asyncio
 import os
 import re
+import shlex
+from collections.abc import Sequence
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -21,27 +23,36 @@ DEFAULT_TIMEOUT_SECONDS = 60.0
 # endless print loop must not fill memory.
 MAX_OUTPUT_CHARS = 20_000
 
-# What checks.json records as the command (the project path is left out).
-NODE_COMMAND_LABEL = (
-    "node --permission --allow-fs-read=<project> "
-    f'--test --test-isolation=none --test-reporter=tap "**/*{TEST_FILE_SUFFIX}"'
-)
+# The suite uses Node's test discovery. A single file is a literal entry point:
+# node:test emits TAP when it registers tests, and an empty file earns zero passes.
+SUITE_ARGS = ["--test", "--test-isolation=none", "--test-reporter=tap", f"**/*{TEST_FILE_SUFFIX}"]
 
 
 async def run_checks(
     storage: FileStorage,
     context: RunContext,
     *,
+    test_file: str | None = None,
+    implementation_files: Sequence[str] = (),
     timeout_seconds: float = DEFAULT_TIMEOUT_SECONDS,
 ) -> CheckExecution:
-    """Execute the suite for this run and return the persisted execution."""
-    if not any(is_test_file(file.path) for file in storage.list_project_files(context)):
+    """Run one existing workspace test file, or the project suite when omitted."""
+    files = storage.list_project_files(context)
+    test_paths = {file.path for file in files if is_test_file(file.path)}
+    if test_file is not None and test_file not in test_paths:
+        raise ValueError(f"Unknown project test file: {test_file}")
+    if not test_paths:
         raise ValueError(f"No test files (*{TEST_FILE_SUFFIX}) exist yet.")
+    args = SUITE_ARGS if test_file is None else ["--test-reporter=tap", f"./{test_file}"]
     project = storage.project_dir(context).resolve()
     started_at = _now()
-    exit_code, timed_out, output = await _run_command(project, timeout_seconds)
+    exit_code, timed_out, output = await _run_command(project, args, timeout_seconds)
     if exit_code not in (0, None) and "SyntaxError" in output:
-        diagnostic = await _syntax_diagnostic(project, storage.list_project_files(context))
+        if test_file is not None:
+            # Node may report the importing test without naming the broken module.
+            candidates = {test_file, *implementation_files}
+            files = [file for file in files if file.path in candidates or str(project / file.path) in output]
+        diagnostic = await _syntax_diagnostic(project, files)
         if diagnostic:
             output = diagnostic + "\n" + output[-(MAX_OUTPUT_CHARS - len(diagnostic) - 1):]
     counts = _parse_tap_counts(output)
@@ -50,7 +61,8 @@ async def run_checks(
         counts["fail"] = 1
     return storage.append_check_execution(
         context,
-        command=NODE_COMMAND_LABEL,
+        command="node --permission --allow-fs-read=<project> " + shlex.join(args),
+        test_file=test_file,
         exit_code=exit_code,
         timed_out=timed_out,
         passed=counts["pass"],
@@ -90,7 +102,7 @@ async def _syntax_diagnostic(project: Path, files) -> str:
     return ""
 
 
-async def _run_command(project: Path, timeout_seconds: float) -> tuple[int | None, bool, str]:
+async def _run_command(project: Path, args: list[str], timeout_seconds: float) -> tuple[int | None, bool, str]:
     """Run the fixed Node command in `project`.
 
     Returns (exit code, timed out, output tail). The exit code is None when
@@ -102,7 +114,7 @@ async def _run_command(project: Path, timeout_seconds: float) -> tuple[int | Non
         f"--allow-fs-read={project}",
     ]
     environment = {"PATH": os.environ.get("PATH", "")}
-    command.extend(["--test", "--test-isolation=none", "--test-reporter=tap", f"**/*{TEST_FILE_SUFFIX}"])
+    command.extend(args)
     try:
         process = await asyncio.create_subprocess_exec(
             *command,
@@ -117,8 +129,9 @@ async def _run_command(project: Path, timeout_seconds: float) -> tuple[int | Non
     tail = OutputTail(MAX_OUTPUT_CHARS)
     timed_out = False
     try:
-        await asyncio.wait_for(tail.collect(process.stdout), timeout_seconds)
-        exit_code = await process.wait()
+        async with asyncio.timeout(timeout_seconds):
+            await tail.collect(process.stdout)
+            exit_code = await process.wait()
     except asyncio.TimeoutError:
         timed_out = True
         exit_code = None

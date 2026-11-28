@@ -288,3 +288,43 @@ def test_codex_chat_configuration_and_shared_gateway(monkeypatch, tmp_path):
     assert [row["event"] for row in rows] == ["started", "completed"]
     assert all(row["provider"] == "codex" and row["reasoningEffort"] == "low" for row in rows)
     assert rows[-1]["totalTokens"] == 110
+
+
+def test_codex_native_role_output_and_tool_use_share_the_gateway(settings, monkeypatch):
+    from langchain_core.tools import tool
+
+    from ai_coder.agents.runtime import AgentRuntime
+    from ai_coder.agents.planner import Plan
+    from ai_coder.config import Provider
+
+    app = create_app(Settings(
+        workspaces_root=settings.workspaces_root, llm_record_path=settings.llm_record_path,
+        codex_transport=CodexTransport.EXEC,
+    ))
+    gateway = app.state.llm
+    adapter = gateway._adapters[Provider.CODEX]
+    tool_turn = {"content": None, "tool_calls": [{"name": "readFile", "arguments": {"path": "old.test.js"}}]}
+    final_turn = {"tool_calls": [], "content": {"spec": "Addition", "features": [{
+        "title": "Add", "criteria": ["Adds integers"], "testFiles": ["add.test.js"],
+        "implementationFiles": ["add.cjs"], "relatedFiles": None, "implementTogether": None,
+    }]}}
+    turns = script_process(adapter, monkeypatch, event_stream(tool_turn), event_stream(final_turn))
+
+    @tool("readFile")
+    def read_file(path: str) -> str:
+        """Read project file contents."""
+        assert path == "old.test.js"
+        return "Existing test."
+
+    runtime = AgentRuntime(gateway=gateway, provider=Provider.CODEX, settings=settings)
+    result = asyncio.run(runtime.execute("planner", "Plan", {}, schema=Plan, tools=[read_file]))
+
+    assert isinstance(result.output, Plan)
+    assert result.output.features[0].relatedFiles == []
+    assert result.output.features[0].implementTogether is False
+    assert len(turns) == 2
+    for (schema, _), reply in zip(turns, [tool_turn, final_turn], strict=True):
+        validator = Draft202012Validator(schema)
+        assert validator.is_valid(reply)
+        assert not validator.is_valid({"tool_calls": [], "content": json.dumps(final_turn["content"])})
+    assert turns[1][1]["conversation"][-1]["content"] == "Existing test."

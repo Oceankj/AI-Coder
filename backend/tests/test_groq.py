@@ -31,6 +31,12 @@ def reply(content=None, *, tool=None, arguments=None):
     })
 
 
+def structured_reply(content):
+    arguments = json.loads(content)
+    name = "Plan" if "features" in arguments else "FileContent"
+    return reply(tool=name, arguments=arguments)
+
+
 @pytest.mark.parametrize("stage,node", [("Tester author.", "tests"), ("Coder.", "code")])
 def test_rate_limit_resumes_exact_step_after_restart(settings, monkeypatch, stage, node):
     calls = []
@@ -45,18 +51,18 @@ def test_rate_limit_resumes_exact_step_after_restart(settings, monkeypatch, stag
             interrupted = True
             return httpx.Response(429, json={"error": {"message": "fixture quota"}})
         if prompt.startswith("Planner."):
-            return reply(json.dumps({"spec": "Export add from add.cjs.", "features": [
+            return structured_reply(json.dumps({"spec": "Export add from add.cjs.", "features": [
                 planned_feature()]}))
         if prompt.startswith("Coordinator report."):
             return reply("Completed addition.")
         if messages[-1]["role"] == "tool":
             return reply("File written.")
         if prompt.startswith("Tester author."):
-            return reply(json.dumps({"content":
+            return structured_reply(json.dumps({"content":
                 "const test = require('node:test'); const assert = require('node:assert/strict');\n"
                 "test('adds', () => assert.equal(require('./add.cjs').add(1,2), 3));"}))
         if prompt.startswith("Coder."):
-            return reply(json.dumps({"content": "exports.add = (a,b) => a+b;"}))
+            return structured_reply(json.dumps({"content": "exports.add = (a,b) => a+b;"}))
         raise AssertionError(prompt[:100])
 
     monkeypatch.setattr(httpx.AsyncClient, "post", provider)
@@ -97,11 +103,11 @@ def test_workspace_chat_runs_red_green_via_groq(settings, monkeypatch, post_writ
     source = "const test = require('node:test');\nconst assert = require('node:assert/strict');\ntest('adds', () => assert.equal(require('./add.cjs').add(1,2), 3));"
     transport = AsyncMock(side_effect=[
         reply(tool="startRun", arguments={"description": "Build an adder", "requirements": []}),
-        reply(json.dumps({"spec": "Export add.", "features": [planned_feature(implementation=["add.cjs", "index.html"])]})),
-        reply(json.dumps({"content": source})),
-        reply(json.dumps({"content": "exports.add = (a,b) => a+b;"})),
+        structured_reply(json.dumps({"spec": "Export add.", "features": [planned_feature(implementation=["add.cjs", "index.html"])]})),
+        structured_reply(json.dumps({"content": source})),
+        structured_reply(json.dumps({"content": "exports.add = (a,b) => a+b;"})),
         post_write_error,
-        reply(json.dumps({"content": "<title>Addition</title>"})),
+        structured_reply(json.dumps({"content": "<title>Addition</title>"})),
         reply("The addition test passed."),
     ])
     monkeypatch.setattr(httpx.AsyncClient, "post", transport)
@@ -206,7 +212,7 @@ def test_groq_model_setting_drives_chat_and_rejects_unknown_models(settings, mon
 def test_tester_repeated_read_errors_stop_before_quota_is_drained(settings, monkeypatch):
     transport = AsyncMock(side_effect=[
         reply(tool="startRun", arguments={"description": "Build a todo app", "requirements": []}),
-        reply(json.dumps({"spec": "Create index.html and todo tests.", "features": [
+        structured_reply(json.dumps({"spec": "Create index.html and todo tests.", "features": [
             planned_feature("Todo", ["Adding an item displays it."], tests=["todo.test.js"], implementation=["index.html"]),
         ]})),
         *(reply(tool="readFile", arguments={"path": "index.html"}) for _ in range(3)),
@@ -231,7 +237,7 @@ def test_tester_repeated_read_errors_stop_before_quota_is_drained(settings, monk
 def test_groq_rate_limit_before_any_test_file_keeps_run_resumable(settings, monkeypatch):
     transport = AsyncMock(side_effect=[
         reply(tool="startRun", arguments={"description": "Build a todo app", "requirements": []}),
-        reply(json.dumps({"spec": "Create a todo app.", "features": [
+        structured_reply(json.dumps({"spec": "Create a todo app.", "features": [
             planned_feature("Todo", ["Adding an item displays it."], tests=["todo.test.js"], implementation=["index.html"]),
         ]})),
         httpx.Response(429, json={"error": {"message": "quota"}}),

@@ -9,13 +9,13 @@ from unittest.mock import AsyncMock, PropertyMock, patch
 from ai_coder.config import load_settings
 from ai_coder.main import create_app
 from ai_coder.llm.codex import CodexAdapter
-from scripted_gemini import ScriptedGemini
+from scripted_gemini import structured_gemini, ScriptedGemini
 
 
 def tdd():
     # Each factory runs in its own disposable uvicorn process.
     patch(
-        "google.genai.models.AsyncModels.generate_content", new=AsyncMock(side_effect=ScriptedGemini())
+        "google.genai.models.AsyncModels.generate_content", new=AsyncMock(side_effect=structured_gemini(ScriptedGemini()))
     ).start()
     return create_app(replace(load_settings(), gemini_api_key="integration-fixture", groq_api_key=""))
 

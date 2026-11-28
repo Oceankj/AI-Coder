@@ -92,10 +92,9 @@ def create_mcp_server(scope: ToolScope, check_timeout_seconds: float = DEFAULT_T
         """Create a project file, or replace its whole content. Missing folders are created."""
         return files.write_file(path, content)
 
-    async def run_checks() -> dict[str, Any]:
-        """Run every *.test.js test with the supported Node or Jest runner and return:
-        outcome, passed and failed counts, exit code, and the end of the log."""
-        return await execution.run_checks()
+    async def run_checks(path: ProjectPath | None = None) -> dict[str, Any]:
+        """Run one project-relative test file, or omit path to run the full Node suite."""
+        return await execution.run_checks(path)
 
     available = {
         "listFiles": list_files,

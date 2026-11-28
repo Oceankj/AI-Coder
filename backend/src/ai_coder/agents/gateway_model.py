@@ -27,12 +27,12 @@ class GatewayModel(BaseChatModel):
         return "ai-coder-gateway"
 
     def bind_tools(self, tools, **kwargs):
-        return self.bind(tools=[convert_to_openai_tool(tool)["function"] for tool in tools])
+        return self.bind(tools=[convert_to_openai_tool(tool)["function"] for tool in tools], **kwargs)
 
     def _generate(self, *args, **kwargs):
         raise NotImplementedError("Use the async model interface.")
 
-    async def _agenerate(self, messages, stop=None, run_manager=None, tools=None, **kwargs):
+    async def _agenerate(self, messages, stop=None, run_manager=None, tools=None, response_format=None, **kwargs):
         self.budget.use_model()
         instructions, history = [], []
         for msg in messages:
@@ -47,6 +47,7 @@ class GatewayModel(BaseChatModel):
             elif isinstance(msg, ToolMessage):
                 item.update(role="tool", name=msg.name, toolCallId=msg.tool_call_id)
             history.append(item)
+        options = {"response_schema": response_format["json_schema"]["schema"]} if response_format else {}
         response = await self.gateway.complete(
             history,
             system_instruction="\n".join(instructions),
@@ -55,6 +56,7 @@ class GatewayModel(BaseChatModel):
             role=self.role,
             request_id=self.request_id,
             tools=tools,
+            **options,
         )
         ai = AIMessage(
             content=response["message"]["content"],

@@ -203,7 +203,8 @@ class FileStorage:
         self.append_event(
             context, "checks",
             f"Feature {feature_number} {phase}: execution {check.id}, "
-            f"{check.passed} passed, {check.failed} failed ({check.outcome}).",
+            f"{check.passed} passed, {check.failed} failed ({check.outcome})"
+            f" [{check.test_file or 'project suite'}].",
         )
         self.update_run(context, checks={"build": "not_run", "tests": check.outcome})
 
@@ -429,6 +430,7 @@ class FileStorage:
         context: RunContext,
         *,
         command: str,
+        test_file: str | None = None,
         exit_code: int | None,
         timed_out: bool,
         passed: int,
@@ -452,6 +454,7 @@ class FileStorage:
             execution = CheckExecution(
                 id=len(executions) + 1,
                 command=command,
+                test_file=test_file,
                 started_at=started_at or now,
                 finished_at=finished_at or now,
                 exit_code=exit_code,

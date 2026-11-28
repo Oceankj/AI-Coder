@@ -34,7 +34,12 @@ class GeminiAdapter:
         # App-local, single-user configuration. Never written to disk or returned.
         self._api_key = api_key
 
-    async def complete(self, messages: list[dict], *, system_instruction: str, tools: list[dict] | None = None) -> dict:
+    async def complete(
+        self, messages: list[dict], *, system_instruction: str, tools: list[dict] | None = None,
+        response_schema: dict | None = None,
+    ) -> dict:
+        if response_schema is not None:
+            raise LLMError(400, "UNSUPPORTED_RESPONSE_SCHEMA", "Gemini structured responses use tool calling.")
         if not self.configured:
             raise LLMError(409, "GEMINI_KEY_REQUIRED", "Add your Gemini API key to start chatting.")
         started = perf_counter()

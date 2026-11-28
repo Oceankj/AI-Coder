@@ -54,17 +54,19 @@ lists the exact graph fields, task inputs, and workspace outputs.
 flowchart TD
     spec["LangGraph passes the feature spec and acceptance criteria"]
     spec --> write["Tester returns test content for the workflow to write"]
-    write --> before["Runner executes the suite and records the pre-implementation result"]
+    write --> before["Runner checks each planned test file individually"]
     before --> review["Tester agent compares the actual result with the spec"]
     review --> redRoute{"LangGraph routes the Tester's assessment"}
     redRoute -->|"Feature is missing as expected: Red"| code["Coder agent reads the spec, tests and failure, then returns implementation content for the workflow to write"]
     redRoute -->|"Test is invalid or misses a criterion"| write
     redRoute -->|"Failed test hook reported blocked; one setup repair"| write
-    redRoute -->|"Already passing and criteria verified"| done["LangGraph completes the feature"]
+    redRoute -->|"Already passing and criteria verified"| regression["Run the full project suite"]
     redRoute -->|"Unclear spec or environment blocker"| pause["Record the blocker and notify the Coordinator"]
-    code --> after["Same runner executes new and regression tests and records the result"]
+    code --> after["Runner rechecks the same planned test files"]
     after --> greenRoute{"LangGraph checks the runner result"}
-    greenRoute -->|"All required tests pass: Green"| done
+    greenRoute -->|"Each planned file passes"| regression
+    regression -->|"Passed"| done["LangGraph completes the feature"]
+    regression -->|"Failed"| pause
     greenRoute -->|"Failure or execution error"| diagnose["Tester agent diagnoses this execution"]
     diagnose --> fixRoute{"LangGraph applies the diagnosis and repair limit"}
     fixRoute -->|"Implementation defect and budget available"| code
@@ -72,7 +74,7 @@ flowchart TD
     fixRoute -->|"Blocker, unknown cause or budget exhausted"| pause
 ```
 
-Both phases of the verify node execute a fixed test command without an LLM. Each hands the next agent a recorded execution from the same run and feature. A failing assertion about required behavior can establish Red. A missing host Node executable blocks verification. If a Red test hook fails and the Tester calls it blocked, the workflow gives the Tester one bounded chance to repair its setup before pausing. During implementation repairs the Coder changes application code and reruns the same tests. The Tester revises tests only when the diagnosis identifies a defect in the tests or the spec changes.
+Both phases of the verify node check the same planned files in order, stopping at the first failure. Each file must register at least one passing test. A test repair targets the failed file, then verification starts from the first planned file again. Each hands the next agent a recorded execution from the same run and feature. A failing assertion about required behavior can establish Red. A missing host Node executable blocks verification. If a Red test hook fails and the Tester calls it blocked, the workflow gives the Tester one bounded chance to repair its setup before pausing. During implementation repairs the Coder changes application code and reruns the same tests. The Tester revises tests only when the diagnosis identifies a defect in the tests or the spec changes.
 
 An absent project JavaScript module identified by the runner is routed deterministically to Coder when it matches the specified module paths (or no paths were specified). Red treats this as expected failure; Green treats it as an implementation defect. Imports outside the project, npm packages, test files, and paths conflicting with an explicitly specified module remain outside this shortcut. Other failures still use Tester diagnosis. Completion relies on Planner's criteria and Tester's executable coverage.
 
@@ -82,7 +84,7 @@ When a test run reports SyntaxError, the executor performs `node --check` on pro
 
 Use Node.js 22.13+ for the runner. Install the backend dependencies, start both services with MSW disabled, select a workspace, and configure the selected provider in the chat panel. A small development request is “Implement a CommonJS module that exports add(a, b). It must add two integers.” Progress and the final Coordinator report appear in that conversation. A blocked run accepts clarification in the same chat.
 
-Each run stores role handoffs in `tasks.json`, Node executions in `checks.json`, and routing decisions and Coordinator reports in `events.jsonl`. The runner executes the entire project suite at both checkpoints. A blocked run keeps the current feature and spec in `run.json` across backend restarts. An interrupted active run is marked failed on startup. Completed runs expose their project ZIP through the download API.
+Each run stores role handoffs in `tasks.json`, Node executions in `checks.json`, and routing decisions and Coordinator reports in `events.jsonl`. Each check records its project-relative `testFile`. Before advancing a feature, the workflow records a separate full-suite Regression check with `testFile: null`. A regression failure pauses the run with the check ID and failure details. After workspace changes, retry verifies the feature files and the suite again. A blocked run keeps the current feature and spec in `run.json` across backend restarts. An interrupted active run is marked failed on startup. Completed runs expose their project ZIP through the download API.
 
 Planner assigns target and related paths. The workflow sends bounded file contents to Tester and Coder and writes their validated responses using role-scoped permissions. Both roles can use `readFile` for missing context. Each agent invocation has a model-call, tool-call, and consecutive-tool-error limit in `agents/runtime.py`; graph repairs have a separate limit. LangGraph publishes tasks and records submissions through the existing storage service. Both verification phases call the same execution service as the MCP `runChecks` tool.
 

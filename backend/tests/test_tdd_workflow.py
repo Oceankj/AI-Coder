@@ -5,6 +5,9 @@
 import asyncio
 import io
 import json
+import os
+import shutil
+from functools import partial
 from dataclasses import replace
 from types import SimpleNamespace
 from zipfile import ZipFile
@@ -15,12 +18,13 @@ from google.genai import types
 from google.genai.models import AsyncModels
 
 from fastapi.testclient import TestClient
-from scripted_gemini import ScriptedGemini, fixture_prompt, planned_feature
+from scripted_gemini import structured_gemini, ScriptedGemini, fixture_prompt, planned_feature
 
 from ai_coder.main import create_app
 from ai_coder.agents.tester import Assessment, Decision, Tester as RoleTester
 from ai_coder.orchestration.tdd import TDDRun
 from ai_coder.models import RunContext
+from ai_coder.workspaces.checks import run_checks
 
 
 def test_green_missing_implementation_returns_to_coder():
@@ -52,7 +56,7 @@ def test_truncated_implementation_repairs_code_without_reauthoring_tests(setting
             part.text = json.dumps({"content": "exports.add = function ("})
         return response
 
-    monkeypatch.setattr(AsyncModels, "generate_content", AsyncMock(side_effect=generate))
+    monkeypatch.setattr(AsyncModels, "generate_content", AsyncMock(side_effect=structured_gemini(generate)))
     app = create_app(replace(settings, gemini_api_key="fixture"))
     with TestClient(app) as client:
         ws = client.post("/api/workspaces", json={"name": "Source syntax attribution"}).json()["id"]
@@ -61,7 +65,8 @@ def test_truncated_implementation_repairs_code_without_reauthoring_tests(setting
         result = app.state.storage.get_run(ws, run.id)
         assert result.status == "completed", result.error
         checks = app.state.storage.list_check_executions(RunContext(ws, run.id))
-        assert [c.outcome for c in checks] == ["failed", "failed", "passed"]
+        assert [c.outcome for c in checks] == ["failed", "failed", "passed", "passed"]
+        assert [c.test_file for c in checks] == ["add.test.js"] * 3 + [None]
         assert "Syntax error in implementation file: add.cjs" in checks[1].log
         assert provider.implementations == 2
         assert test_steps == 1
@@ -171,7 +176,7 @@ def test_red_missing_specified_module_routes_to_coder(settings, monkeypatch, tmp
 
 def test_legacy_acceptance_checkpoint_finishes_without_replaying_features(settings, monkeypatch):
     provider = ScriptedGemini()
-    generate = AsyncMock(side_effect=provider)
+    generate = AsyncMock(side_effect=structured_gemini(provider))
     monkeypatch.setattr(AsyncModels, "generate_content", generate)
     app = create_app(replace(settings, gemini_api_key="fixture"))
     with TestClient(app) as client:
@@ -229,7 +234,7 @@ def test_package_request_requires_the_users_actual_approval(settings, monkeypatc
             (module / "index.js").write_text("module.exports = {};")
         install.side_effect = install_fake
 
-    monkeypatch.setattr(AsyncModels, "generate_content", AsyncMock(side_effect=generate))
+    monkeypatch.setattr(AsyncModels, "generate_content", AsyncMock(side_effect=structured_gemini(generate)))
     app = create_app(replace(settings, gemini_api_key="fixture"))
     with TestClient(app) as client:
         ws = client.post("/api/workspaces", json={"name": "Package approval"}).json()["id"]
@@ -307,7 +312,7 @@ def chat(client, workspace, text, **context):
 
 
 def test_chat_to_verified_download(settings, monkeypatch):
-    monkeypatch.setattr(AsyncModels, "generate_content", AsyncMock(side_effect=ScriptedGemini(block=True)))
+    monkeypatch.setattr(AsyncModels, "generate_content", AsyncMock(side_effect=structured_gemini(ScriptedGemini(block=True))))
     app = create_app(replace(settings, gemini_api_key="integration-fixture"))
     with TestClient(app) as client:
         workspace = client.post("/api/workspaces", json={"name": "TDD integration"}).json()["id"]
@@ -330,10 +335,10 @@ def test_chat_to_verified_download(settings, monkeypatch):
         directory = settings.workspaces_root / workspace / "runs" / run
         assert (directory / "artifacts" / f"{run}.zip").is_file()
         checks = json.loads((directory / "checks.json").read_text())["executions"]
-        assert [c["outcome"] for c in checks] == ["failed", "failed", "failed", "passed"]
-        assert [c["passed"] for c in checks] == [0, 0, 0, 1]
+        assert [c["outcome"] for c in checks] == ["failed", "failed", "failed", "passed", "passed"]
+        assert [c["passed"] for c in checks] == [0, 0, 0, 1, 1]
         assert "MODULE_NOT_FOUND" in checks[0]["log"]
-        assert "0 !== 3" in checks[-2]["log"]
+        assert "0 !== 3" in checks[2]["log"]
         calls = [json.loads(line) for line in settings.llm_record_path.read_text().splitlines()]
         run_calls = [c for c in calls if c.get("runId") == run and c["event"] == "completed"]
         assert {c["role"] for c in run_calls} == {"planner", "tester", "coder", "coordinator"}
@@ -362,7 +367,7 @@ def test_repair_limit_and_feature_routing(
     settings, monkeypatch, max_repairs, second_feature, expected_status
 ):
     provider = ScriptedGemini(second_feature=second_feature)
-    monkeypatch.setattr(AsyncModels, "generate_content", AsyncMock(side_effect=provider))
+    monkeypatch.setattr(AsyncModels, "generate_content", AsyncMock(side_effect=structured_gemini(provider)))
     app = create_app(replace(settings, max_repairs=max_repairs, gemini_api_key="integration-fixture"))
     with TestClient(app) as client:
         workspace = client.post("/api/workspaces", json={"name": "TDD routing"}).json()["id"]
@@ -400,7 +405,7 @@ def test_repair_limit_and_feature_routing(
 def test_invalid_plan_stops_before_implementation(settings, monkeypatch, titles, status):
     provider = ScriptedGemini()
     provider.spec["features"] = [planned_feature(title, ["Returns 3"]) for title in titles]
-    monkeypatch.setattr(AsyncModels, "generate_content", AsyncMock(side_effect=provider))
+    monkeypatch.setattr(AsyncModels, "generate_content", AsyncMock(side_effect=structured_gemini(provider)))
     app = create_app(replace(settings, gemini_api_key="fixture", max_features=1))
     with TestClient(app) as client:
         ws = client.post("/api/workspaces", json={"name": "Planning"}).json()["id"]
@@ -468,7 +473,7 @@ def test_unverified_feature_cannot_complete(settings, monkeypatch, case):
             )})
         return reply
 
-    monkeypatch.setattr(AsyncModels, "generate_content", AsyncMock(side_effect=generate))
+    monkeypatch.setattr(AsyncModels, "generate_content", AsyncMock(side_effect=structured_gemini(generate)))
     app = create_app(replace(settings, gemini_api_key="fixture", max_repairs=2))
     with TestClient(app) as client:
         ws = client.post("/api/workspaces", json={"name": "Evidence"}).json()["id"]
@@ -491,3 +496,127 @@ def test_unverified_feature_cannot_complete(settings, monkeypatch, case):
             assert [e["message"] for e in events if e["type"] == "feature_completed"] == ["Addition"]
         else:
             assert provider.implementations == 0
+
+
+def test_skipped_target_repairs_only_that_file_and_never_advances(settings, monkeypatch):
+    provider = ScriptedGemini()
+    provider.spec["features"][0]["testFiles"] = ["existing.test.js", "skipped.test.js"]
+    authored = []
+
+    def generate(**kwargs):
+        response = provider(**kwargs)
+        if fixture_prompt(**kwargs).startswith("Tester author."):
+            task = json.loads(kwargs["contents"][0].parts[0].text)
+            path = task["target"]["path"]
+            authored.append(path)
+            source = "require('node:test')('existing', () => {});" if path == "existing.test.js" else (
+                "require('node:test').skip('new behavior', () => {});"
+            )
+            response.candidates[0].content.parts[0].text = json.dumps({"content": source})
+        return response
+
+    monkeypatch.setattr(AsyncModels, "generate_content", AsyncMock(side_effect=structured_gemini(generate)))
+    app = create_app(replace(settings, gemini_api_key="fixture", max_repairs=1))
+    with TestClient(app) as client:
+        ws = app.state.storage.create_workspace("Independent file verdicts").id
+        run = client.portal.call(app.state.runs.start, ws, "Build an adder", [])
+        client.portal.call(app.state.scheduler.wait_idle)
+        result = app.state.storage.get_run(ws, run.id)
+        assert result.status == "blocked" and "skipped.test.js" in result.error
+        assert authored == ["existing.test.js", "skipped.test.js", "skipped.test.js"]
+        assert provider.implementations == 0
+        checks = app.state.storage.list_check_executions(RunContext(ws, run.id))
+        assert [(c.test_file, c.outcome) for c in checks] == [
+            ("existing.test.js", "passed"), ("skipped.test.js", "failed"),
+        ] * 2
+
+
+@pytest.mark.parametrize("entry", ["green", "red_review"])
+def test_project_regression_blocks_without_feature_repair_and_rechecks_on_resume(settings, monkeypatch, entry):
+    provider = ScriptedGemini()
+    monkeypatch.setattr(AsyncModels, "generate_content", AsyncMock(side_effect=structured_gemini(provider)))
+    app = create_app(replace(settings, gemini_api_key="fixture", max_repairs=0))
+    with TestClient(app) as client:
+        storage = app.state.storage
+        ws = storage.create_workspace("Regression gate").id
+        run = storage.create_run(ws, "Verify addition", [])
+        context = RunContext(ws, run.id)
+        project = storage.project_dir(context)
+        target, unrelated = project / "add.test.js", project / "older.test.js"
+        passing = "require('node:test')('works', () => {});"
+        target.write_text(passing)
+        unrelated.write_text("require('node:test')('older behavior', () => {throw Error('regression')});")
+        storage.block_run(context, "Previous interruption", {
+            **provider.spec, "index": 0, "resume_node": entry,
+            "execution": {"id": 1, "outcome": "passed", "passed": 1},  # legacy suite-only evidence
+        })
+        client.portal.call(app.state.runs.resume, context, "Continue")
+        client.portal.call(app.state.scheduler.wait_idle)
+        result = storage.get_run(ws, run.id)
+        assert result.status == "blocked" and "older behavior" in result.error
+        assert result.continuation["resume_node"] == "regression" and result.repair_count == 0
+        checks = storage.list_check_executions(context)
+        assert [(c.test_file, c.outcome) for c in checks] == [("add.test.js", "passed"), (None, "failed")]
+
+        unrelated.write_text(passing)
+        # Workspace edits during a pause can invalidate an earlier feature verdict.
+        if entry == "red_review":
+            target.write_text("// no registered tests")
+        client.portal.call(app.state.runs.resume, context, "Recheck")
+        client.portal.call(app.state.scheduler.wait_idle)
+        result = storage.get_run(ws, run.id)
+        if entry == "green":
+            assert result.status == "completed"
+            assert [(c.test_file, c.outcome) for c in storage.list_check_executions(context)[2:]] == [
+                ("add.test.js", "passed"), (None, "passed")
+            ]
+        else:
+            assert result.status == "blocked" and "No test passed in add.test.js" in result.error
+        assert provider.implementations == 0
+
+
+def test_node_exit_timeout_releases_next_run_in_workspace(settings, tmp_path, monkeypatch):
+    real_node = shutil.which("node")
+    if not real_node:
+        pytest.skip("Node.js is not installed")
+    wrapper = tmp_path / "node"
+    # Only the first runner invocation closes its output and stays alive.
+    wrapper.write_text(
+        '#!/bin/sh\nif mkdir "$0.once" 2>/dev/null; then\n'
+        '  exec 1>&- 2>&-\n  exec /bin/sleep 10\nfi\n'
+        f'exec "{real_node}" "$@"\n'
+    )
+    wrapper.chmod(0o755)
+    monkeypatch.setenv("PATH", f"{tmp_path}:{os.environ['PATH']}")
+    monkeypatch.setattr("ai_coder.orchestration.tdd.run_checks", partial(run_checks, timeout_seconds=1))
+    monkeypatch.setattr(AsyncModels, "generate_content", AsyncMock(side_effect=structured_gemini(ScriptedGemini())))
+    app = create_app(replace(settings, gemini_api_key="fixture"))
+    storage, runs, scheduler = app.state.storage, app.state.runs, app.state.scheduler
+
+    async def exercise():
+        ws = storage.create_workspace("Queue after timeout").id
+        first = runs.start(ws, "Build addition", [])
+        second = runs.start(ws, "Build addition", [])
+        await asyncio.wait_for(scheduler.wait_idle(), 8)
+        assert storage.get_run(ws, first.id).status == "blocked"
+        assert storage.list_check_executions(RunContext(ws, first.id))[0].timed_out
+        assert storage.get_run(ws, second.id).status == "completed"
+
+    asyncio.run(exercise())
+
+
+def test_missing_module_uses_importer_and_current_feature_targets(settings):
+    storage = create_app(settings).state.storage
+    workspace = storage.create_workspace("Nested test")
+    run = storage.create_run(workspace.id, "Implement addition", [])
+    context = RunContext(workspace.id, run.id)
+    root = storage.project_dir(context)
+    workflow = TDDRun(storage, None, settings, context)
+    state = {
+        "index": 0, "features": [planned_feature(tests=["tests/add.test.js"], implementation=["src/add.cjs"])],
+        "spec": "This project has src/add.cjs and src/other.cjs.",
+        "execution": {"testFile": "tests/add.test.js"},
+    }
+    for module, expected in [("add.cjs", "src/add.cjs"), ("other.cjs", None)]:
+        state["execution"]["log"] = f"Cannot find module './{module}'\nRequire stack:\n- {root}/src/shared.cjs"
+        assert workflow.missing_implementation(state) == expected

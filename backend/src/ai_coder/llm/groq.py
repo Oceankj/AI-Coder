@@ -39,8 +39,11 @@ class GroqAdapter:
         self._api_key = key
 
     async def complete(
-        self, messages: list[dict], *, system_instruction: str, tools: list[dict] | None = None
+        self, messages: list[dict], *, system_instruction: str, tools: list[dict] | None = None,
+        response_schema: dict | None = None,
     ) -> dict:
+        if response_schema is not None:
+            raise LLMError(400, "UNSUPPORTED_RESPONSE_SCHEMA", "Groq structured responses use tool calling.")
         if not self.configured:
             raise LLMError(409, "GROQ_KEY_REQUIRED", "Add your Groq API key to start chatting.")
         started = perf_counter()

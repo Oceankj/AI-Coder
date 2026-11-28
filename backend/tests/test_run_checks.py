@@ -227,3 +227,24 @@ def test_runner_returns_distinct_persisted_red_and_green_results(storage, contex
     assert red.outcome == "failed" and green.outcome == "passed"
     assert red.id != green.id
     assert storage.list_check_executions(context) == [red, green]
+
+
+def test_single_file_is_literal_and_requires_a_registered_test(storage, context):
+    path = "[a].test.js"
+    write(storage, context, "a.test.js", TEST_HEADER + 'test("other", () => {});')
+    write(storage, context, path, "// no registered tests")
+    result = asyncio.run(run_project_checks(storage, context, test_file=path))
+    assert result.test_file == path and result.passed == 0 and result.outcome == "failed"
+    for invalid in ("missing.test.js", "../a.test.js", "*.test.js", "playlist.js", ""):
+        with pytest.raises(ValueError, match="Unknown project test file"):
+            asyncio.run(run_project_checks(storage, context, test_file=invalid))
+
+
+def test_node_timeout_includes_wait_after_output_closes(storage, context, tmp_path, monkeypatch):
+    node = tmp_path / "node"
+    node.write_text("#!/bin/sh\nexec 1>&- 2>&-\nexec /bin/sleep 5\n")
+    node.chmod(0o755)
+    monkeypatch.setenv("PATH", str(tmp_path))
+    write(storage, context, "test.test.js", "// test")
+    result = asyncio.run(asyncio.wait_for(run_project_checks(storage, context, timeout_seconds=.1), 2))
+    assert result.timed_out and result.exit_code is None

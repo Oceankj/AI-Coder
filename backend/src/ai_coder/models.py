@@ -214,6 +214,7 @@ class CheckExecution(CamelModel):
 
     id: int
     command: str
+    test_file: str | None = None  # None for project-wide and historical executions.
     started_at: str
     finished_at: str
     exit_code: int | None  # None when the process was killed by the timeout

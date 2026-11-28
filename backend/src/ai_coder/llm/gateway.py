@@ -34,6 +34,7 @@ class LLMGateway:
         self, messages: list[dict], *, system_instruction: str, provider: Provider = Provider.GEMINI,
         context: RunContext | None = None, role: AgentRole | Literal["coordinator"] | None = None,
         request_id: str | None = None, tools: list[dict] | None = None,
+        response_schema: dict | None = None,
     ) -> dict:
         if (context is None) != (role is None):
             raise ValueError("Agent model calls require both run context and role.")
@@ -56,6 +57,8 @@ class LLMGateway:
         try:
             async with asyncio.timeout(adapter.timeout_seconds):
                 options = {"tools": tools} if tools else {}
+                if response_schema is not None:
+                    options["response_schema"] = response_schema
                 result = await adapter.complete(messages, system_instruction=system_instruction, **options)
         except asyncio.CancelledError:
             await self._records.write({**fields, "event": AICallEvent.CANCELLED, "durationMs": round((perf_counter() - started) * 1000, 2)})

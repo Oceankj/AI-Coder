@@ -27,10 +27,10 @@ def test_start_run_persists_original_user_messages_for_every_provider(client, mo
     async def fake_invoke(model, prompt, messages, tools, timeout):
         assert model.provider == provider
         result = await tools[0].ainvoke({"description": "Build a playlist", "requirements": requirements})
-        return [AIMessage(content=result, response_metadata={
+        return {"messages": [AIMessage(content=result, response_metadata={
             "usage": {"apiCalls": 1, "inputTokens": 1, "outputTokens": 1, "totalTokens": 2},
             "model": "fixture", "resolvedModel": "fixture", "timing": {},
-        })]
+        })]}
 
     monkeypatch.setattr(runtime_module, "invoke", fake_invoke)
     response = client.post("/api/chat", json={
@@ -87,13 +87,13 @@ def test_run_tools_report_manifest_and_retry_latest_blocked_run(monkeypatch, tmp
         assert result["packageJsonExists"] is True
         assert result["reason"] == "npm install failed (exit 1)"
         assert await tools[2].ainvoke({"clarification": messages[-1][1]}) == "Resumed development run run-1."
-        return [AIMessage(
+        return {"messages": [AIMessage(
             content="Resumed development run run-1.",
             response_metadata={
                 "usage": {"apiCalls": 1, "inputTokens": 1, "outputTokens": 1, "totalTokens": 2},
                 "model": "fixture", "resolvedModel": "fixture", "timing": {},
             },
-        )]
+        )]}
 
     monkeypatch.setattr(runtime_module, "invoke", fake_invoke)
     response = asyncio.run(coordinate(app, body, "request-1"))
@@ -115,10 +115,10 @@ def test_chat_without_workspace_uses_runtime_without_reading_a_run(monkeypatch):
         assert model.request_id == "chat-request"
         assert not tools
         assert messages == [("user", "Hello")]
-        return [AIMessage(content="Hello back", response_metadata={
+        return {"messages": [AIMessage(content="Hello back", response_metadata={
             "usage": {"inputTokens": 1, "outputTokens": 2, "totalTokens": 3},
             "model": "fixture", "resolvedModel": "fixture", "timing": {},
-        })]
+        })]}
 
     monkeypatch.setattr(runtime_module, "invoke", fake_invoke)
     response = asyncio.run(coordinate(app, body, "chat-request"))

@@ -10,7 +10,7 @@ import pytest
 from fastapi.testclient import TestClient
 from google.genai.models import AsyncModels
 
-from scripted_gemini import ScriptedGemini, fixture_prompt, planned_feature
+from scripted_gemini import structured_gemini, ScriptedGemini, fixture_prompt, planned_feature
 from ai_coder.agents.tester import Tester as RoleTester
 from ai_coder.main import create_app
 from ai_coder.models import AgentRole, RunContext
@@ -51,7 +51,7 @@ def test_coder_input_contains_current_disk_tests_and_latest_evidence(coder_run):
         "tests": [{"path": "add.test.js", "content": "// Revised test"}],
         "target": {"path": "add.cjs", "content": None}, "relatedFiles": [],
         "execution": {"command": "node --test", "outcome": "failed", "log": "Expected 3, got 0"},
-        "clarification": "Integers only",
+        "clarification": "Integers only", "assessment": state["assessment"],
     }
 
 
@@ -103,8 +103,13 @@ def test_coder_receives_tests_through_gateway_and_keeps_repair_records(settings,
             task = json.loads(kwargs["contents"][0].parts[0].text)
             assert config.system_instruction == RoleTester.SYSTEM_PROMPT
             diagnosing = task_prompt.startswith("Tester diagnosis")
-            assert bool(config.tools) != diagnosing
-            assert "outputFormat" in task
+            names = {tool.name for group in config.tools for tool in group.function_declarations}
+            assert ("readFile" in names) != diagnosing
+            assert {"Assessment" if diagnosing else "FileContent"} <= names
+            assert "outputFormat" not in task
+            if diagnosing:
+                assert task["test"]["path"] == task["execution"]["testFile"]
+                assert "assert.equal" in task["test"]["content"]
             tester_calls.append(task_prompt.split(". ", 1)[0])
         if task_prompt.startswith("Coder."):
             first_message = kwargs["contents"][0].parts[0]
@@ -112,7 +117,9 @@ def test_coder_receives_tests_through_gateway_and_keeps_repair_records(settings,
                 payload = json.loads(first_message.text)
                 assert payload["tests"][0]["path"] == "add.test.js"
                 assert "assert.equal" in payload["tests"][0]["content"]
-                assert not {"taskFeature", "assessment", "environment", "existingTestFiles"} & payload.keys()
+                assert payload["execution"]["testFile"] == "add.test.js"
+                assert payload["assessment"]["reason"]
+                assert not {"taskFeature", "environment", "existingTestFiles"} & payload.keys()
                 assert payload["target"]["path"] == "add.cjs"
                 assert all(
                     tool.name != "writeFile" for tool in kwargs["config"].tools[0].function_declarations
@@ -120,7 +127,7 @@ def test_coder_receives_tests_through_gateway_and_keeps_repair_records(settings,
                 inputs.append(payload)
         return provider(**kwargs)
 
-    monkeypatch.setattr(AsyncModels, "generate_content", AsyncMock(side_effect=generate))
+    monkeypatch.setattr(AsyncModels, "generate_content", AsyncMock(side_effect=structured_gemini(generate)))
     app = create_app(replace(settings, gemini_api_key="fixture"))
     with TestClient(app) as client:
         workspace = app.state.storage.create_workspace("Gateway handoff")
@@ -164,7 +171,7 @@ def test_coordinated_targets_share_one_model_call(settings, monkeypatch):
             return reply
         return provider(**kwargs)
 
-    monkeypatch.setattr(AsyncModels, "generate_content", AsyncMock(side_effect=generate))
+    monkeypatch.setattr(AsyncModels, "generate_content", AsyncMock(side_effect=structured_gemini(generate)))
     app = create_app(replace(settings, gemini_api_key="fixture"))
     with TestClient(app) as client:
         storage = app.state.storage

@@ -138,8 +138,9 @@ async def install_approved_packages(project: Path, packages: dict[str, str], *, 
             raise PackageInstallError("npm was not found on PATH; install Node.js and npm on the backend host.") from error
         output = OutputTail(2000)
         try:
-            await asyncio.wait_for(output.collect(process.stdout), timeout_seconds)
-            code = await process.wait()
+            async with asyncio.timeout(timeout_seconds):
+                await output.collect(process.stdout)
+                code = await process.wait()
         except asyncio.TimeoutError as error:
             raise PackageInstallError(f"npm {command[0]} exceeded the environment setup timeout.") from error
         finally:

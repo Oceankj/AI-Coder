@@ -20,12 +20,12 @@ This guide maps the running implementation to its files. For the user-facing flo
 `TDDWorkflow.run(context)` creates a `TDDRun`. Read `build_graph` for the four
 nodes, then follow `plan → tests → verify (Red) → code → verify (Green)
 → plan`. A failing verification can return to `code` or `tests`, or pause.
-When verification passes, `plan` advances the feature index. It calls Planner
+After each planned file passes individually, the workflow runs the workspace regression suite. A passing suite lets `plan` advance the feature index. It calls Planner
 for an initial plan or a revision. After the last verified feature, it packages
 the project and records the Coordinator report.
 
 The table follows one addition feature. Agent input cells show the task before
-`AgentRuntime` adds `instructions` and any `outputFormat`. State output cells
+`AgentRuntime` adds `instructions`. State output cells
 show updates that merge into the existing graph state.
 
 <table>
@@ -113,7 +113,9 @@ show updates that merge into the existing graph state.
   },
   "execution": {
     "id": 1,
-    "command": "node --permission --allow-fs-read=&lt;project&gt; --test --test-isolation=none --test-reporter=tap \"**/*.test.js\"",
+    "testFile": "add.test.js",
+    "passedTestFiles": [],
+    "command": "node --permission --allow-fs-read=&lt;project&gt; --test-reporter=tap ./add.test.js",
     "startedAt": "2026-11-27T18:12:00.000Z",
     "finishedAt": "2026-11-27T18:12:00.100Z",
     "exitCode": 1,
@@ -123,12 +125,18 @@ show updates that merge into the existing graph state.
     "outcome": "failed",
     "log": "AssertionError: expected 3, received 0"
   },
+  "test": {
+    "path": "add.test.js",
+    "content": "const test = require('node:test'); test('adds', () =&gt; require('node:assert/strict').equal(require('./add.cjs').add(1,2), 3));"
+  },
   "clarification": null
 }</pre></td>
 <td><p>The following state update shows the branch where the workflow detects a missing implementation and classifies it directly.</p><pre>{
   "execution": {
     "id": 1,
-    "command": "node --permission --allow-fs-read=&lt;project&gt; --test --test-isolation=none --test-reporter=tap \"**/*.test.js\"",
+    "testFile": "add.test.js",
+    "passedTestFiles": [],
+    "command": "node --permission --allow-fs-read=&lt;project&gt; --test-reporter=tap ./add.test.js",
     "startedAt": "2026-11-27T18:12:00.000Z",
     "finishedAt": "2026-11-27T18:12:00.100Z",
     "exitCode": 1,
@@ -169,13 +177,19 @@ show updates that merge into the existing graph state.
     }
   ],
   "execution": {
-    "command": "node --permission --allow-fs-read=&lt;project&gt; --test --test-isolation=none --test-reporter=tap \"**/*.test.js\"",
+    "testFile": "add.test.js",
+    "passedTestFiles": [],
+    "command": "node --permission --allow-fs-read=&lt;project&gt; --test-reporter=tap ./add.test.js",
     "outcome": "failed",
     "exitCode": 1,
     "timedOut": false,
     "passed": 0,
     "failed": 1,
     "log": "Error: Cannot find module './add.cjs'"
+  },
+  "assessment": {
+    "decision": "expected_failure",
+    "reason": "The required implementation module add.cjs has not been created."
   },
   "target": {
     "path": "add.cjs",
@@ -201,11 +215,13 @@ show updates that merge into the existing graph state.
 </tr>
 <tr>
 <th scope="row">5. Green verification</th>
-<td><p>The fixed runner executes the workspace tests, including regression tests, against the latest implementation.</p></td>
-<td><p>A passing execution with at least one test sends this state update to <code>plan</code>. A failure updates the execution evidence and can trigger a bounded repair.</p><pre>{
+<td><p>The runner executes each planned test file against the latest implementation. Each execution in checks.json identifies its testFile. Once all files pass, the workspace suite runs as a separate Regression check.</p></td>
+<td><p>When each planned file has a passing case and the full suite passes, verification sends this state update to <code>plan</code>. A failure updates the execution evidence and can trigger a bounded repair.</p><pre>{
   "execution": {
     "id": 2,
-    "command": "node --permission --allow-fs-read=&lt;project&gt; --test --test-isolation=none --test-reporter=tap \"**/*.test.js\"",
+    "testFile": "add.test.js",
+    "passedTestFiles": ["add.test.js"],
+    "command": "node --permission --allow-fs-read=&lt;project&gt; --test-reporter=tap ./add.test.js",
     "startedAt": "2026-11-27T18:12:05.000Z",
     "finishedAt": "2026-11-27T18:12:05.100Z",
     "exitCode": 0,
@@ -237,7 +253,7 @@ above. Model task instructions and output format are added by the runtime.
 
 `run_step` saves `continuation.resume_node` and the input before the external
 operation. `resume_at` maps the saved substep to its owning graph node. The saved `file_index` identifies the pending authoring group. Older checkpoints without file targets acquire paths for pending features. Existing
-Red, Green and diagnosis checkpoints remain readable. Legacy environment
+Red, Green and diagnosis checkpoints remain readable. Pending diagnoses or repairs with legacy suite-only evidence repeat the scoped check. Retrying a blocked regression rechecks each planned test file before the suite. Legacy environment
 checkpoints map to test authorship or the affected check. A legacy final-review
 checkpoint after all features passed proceeds to packaging. The selected provider and project files stay attached
 to the run.
@@ -256,16 +272,18 @@ await tester.write_cases(self.tester_input(state), task_record=self.task_record(
 ```
 
 Each role owns one stable `SYSTEM_PROMPT`. Its task methods supply instructions,
-output schemas and allowed tools for the current invocation. Runtime puts worker
-`instructions` and `outputFormat` in the task message. Creating the
-role object makes no model request and opens no MCP connection. The runtime
-executes each invocation with a fresh conversation, budget and tool connection;
-it applies the requested output parser and write requirement. It never reads
+output schemas and allowed tools for the current invocation. Runtime passes
+worker `instructions` in the task message and the Pydantic class in LangChain's
+`response_format`. Codex uses `ProviderStrategy` through the gateway, and
+Gemini and Groq use `ToolStrategy`. LangChain returns a validated
+`structured_response` before the runtime applies the output. An invalid
+handoff pauses the run. Creating a role object makes no model request and
+opens no MCP connection. Each invocation has its own conversation and budget. It never reads
 `assessment`, `taskFeature` or other model input to infer recording metadata.
 The workflow supplies `TaskRecord` separately to enrich lifecycle records.
 Worker methods supply their stage; runtime automatically records scoped stages
 with empty task metadata when none was supplied.
-`execute` returns an `AgentResponse` containing the parsed output and conversation
+`execute` returns an `AgentResponse` containing the validated output and conversation
 messages. Role methods return its output; API uses its aggregated model metadata.
 
 Read these files by responsibility:

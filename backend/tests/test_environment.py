@@ -90,3 +90,12 @@ def test_npm_errors_are_reported_safely(tmp_path, monkeypatch, diagnostic):
     with pytest.raises(PackageInstallError) as failure:
         asyncio.run(install_approved_packages(tmp_path, {"jsdom": "26.1.0"}))
     assert "npm install failed" in str(failure.value)
+
+
+def test_install_timeout_includes_wait_after_output_closes(tmp_path, monkeypatch):
+    npm = tmp_path / "npm"
+    npm.write_text("#!/bin/sh\nexec 1>&- 2>&-\nexec /bin/sleep 5\n")
+    npm.chmod(0o755)
+    monkeypatch.setenv("PATH", str(tmp_path))
+    with pytest.raises(PackageInstallError, match="exceeded the environment setup timeout"):
+        asyncio.run(asyncio.wait_for(install_approved_packages(tmp_path, {"example": "1.0.0"}, timeout_seconds=.1), 2))

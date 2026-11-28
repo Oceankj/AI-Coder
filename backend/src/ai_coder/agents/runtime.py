@@ -7,12 +7,13 @@ import json
 from dataclasses import dataclass
 
 from langchain.agents import create_agent
-from langchain_core.output_parsers import PydanticOutputParser
+from langchain.agents.structured_output import ProviderStrategy, StructuredOutputError, ToolStrategy
 from langchain_core.messages import AIMessage
-from pydantic import BaseModel
+from pydantic import BaseModel, ValidationError
 
 from ai_coder.agents.gateway_model import GatewayModel
 from ai_coder.agents.tools import bounded_tools, file_read_tool
+from ai_coder.config import Provider
 from ai_coder.llm.errors import LLMError
 from ai_coder.models import AgentRole, TaskFeature
 
@@ -53,17 +54,31 @@ class AgentBudget:
             )
 
 
-async def invoke(model, prompt, messages, tools, timeout):
-    agent = create_agent(model=model, tools=tools, system_prompt=prompt)
+async def invoke(model, prompt, messages, tools, timeout, *, response_format=None):
+    agent = create_agent(model=model, tools=tools, system_prompt=prompt, response_format=response_format)
     async with asyncio.timeout(timeout):
         state = await agent.ainvoke(
             {"messages": messages}, {"recursion_limit": AGENT_GRAPH_RECURSION_LIMIT}
         )
-    return state["messages"]
+    return state
 
 
 class AgentExecutionError(RuntimeError):
     """An invocation did not satisfy its requested execution contract."""
+
+
+def _structured_output_error(schema, error):
+    source = getattr(error, "source", None)
+    while source is not None and not isinstance(source, ValidationError):
+        source = source.__cause__
+    if isinstance(source, ValidationError):
+        issue = source.errors(include_input=False, include_context=False)[0]
+        location = issue["loc"]
+        field = location[0] if location and location[0] in schema.model_fields else None
+        if field:
+            return f"{schema.__name__}.{field} failed validation ({issue['type']})."
+        return f"{schema.__name__} response failed validation ({issue['type']})."
+    return f"{schema.__name__} response failed validation ({type(error).__name__})."
 
 
 @dataclass
@@ -96,13 +111,9 @@ class AgentResponse:
         return {key: metadata[key] for key in ("usage", "model", "resolvedModel", "timing")}
 
 
-def _task_messages(payload, instructions, parser):
-    if instructions is not None or parser is not None:
-        payload = {**(payload or {})}
-        if instructions is not None:
-            payload["instructions"] = instructions
-        if parser is not None:
-            payload["outputFormat"] = parser.get_format_instructions()
+def _task_messages(payload, instructions):
+    if instructions is not None:
+        payload = {**(payload or {}), "instructions": instructions}
     return [("user", json.dumps(payload))]
 
 
@@ -146,17 +157,30 @@ class AgentRuntime:
         written_paths = []
         try:
             model = self.create_model(role)
-            parser = PydanticOutputParser(pydantic_object=schema) if schema else None
-            history = messages if messages is not None else _task_messages(payload, instructions, parser)
+            history = messages if messages is not None else _task_messages(payload, instructions)
             available = bounded_tools(tools or [], model.budget)
             if use_file_tools:
                 available.append(file_read_tool(self.storage, self.context, role, model.budget))
 
-            replies = await invoke(
-                model, system_prompt, history, available, self.settings.agent_timeout_seconds,
-            )
-            reply = replies[-1].text
-            output = parser.parse(reply) if parser else reply
+            options = {}
+            if schema is not None:
+                strategy = (ProviderStrategy(schema) if self.provider == Provider.CODEX
+                            else ToolStrategy(schema, handle_errors=False))
+                options["response_format"] = strategy
+            try:
+                state = await invoke(
+                    model, system_prompt, history, available, self.settings.agent_timeout_seconds, **options,
+                )
+            except StructuredOutputError as error:
+                raise AgentExecutionError(_structured_output_error(schema, error)) from None
+
+            replies = state["messages"]
+            if schema is None:
+                output = replies[-1].text
+            else:
+                output = state.get("structured_response")
+                if output is None:
+                    raise AgentExecutionError(f"Agent did not submit a {schema.__name__} response.")
 
             if validate_output is not None:
                 validate_output(output)

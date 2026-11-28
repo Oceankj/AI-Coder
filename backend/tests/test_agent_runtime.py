@@ -30,6 +30,8 @@ class ScriptedGateway:
         self.calls.append((history, options))
         return {
             "message": {"content": json.dumps({"spec": "Add integers", "features": [planned_feature()]})},
+            "toolCalls": [{"name": "Plan", "args": {"spec": "Add integers", "features": [planned_feature()]},
+                           "id": "plan-1"}] if options.get("tools") else [],
             "usage": {"inputTokens": 2, "outputTokens": 3, "totalTokens": 5},
             "model": "fixture", "resolvedModel": "fixture", "timing": {},
         }

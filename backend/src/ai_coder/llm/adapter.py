@@ -23,6 +23,7 @@ class ModelAdapter(Protocol):
 
     async def complete(
         self, messages: list[dict], *, system_instruction: str, tools: list[dict] | None = None,
+        response_schema: dict | None = None,
     ) -> dict:
         """Check local prerequisites and return a normalized model decision."""
         ...

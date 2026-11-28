@@ -1,6 +1,7 @@
 """Describe and validate the structured arguments for Codex role tools."""
 
 from jsonschema import Draft202012Validator
+from langchain_core.utils.json_schema import dereference_refs
 
 
 def _closed_object(properties, required=None):
@@ -35,7 +36,12 @@ def _tool_parameters(tool):
     return tool.get("parameters") or {"type": "object"}
 
 
-def tool_reply_schema(tools):
+def structured_content_schema(response_schema):
+    schema = dereference_refs(response_schema)
+    return {key: value for key, value in schema.items() if key != "$defs"}
+
+
+def tool_reply_schema(tools, response_schema=None):
     variants = [
         _closed_object({
             "name": {"type": "string", "enum": [tool["name"]]},
@@ -47,7 +53,14 @@ def tool_reply_schema(tools):
         calls = {"type": "array", "items": variants[0] if len(variants) == 1 else {"anyOf": variants}}
     else:
         calls = {"type": "array", "items": _closed_object({}), "maxItems": 0}
-    return _closed_object({"content": {"type": "string"}, "tool_calls": calls})
+    content = {"type": "string"}
+    if response_schema is not None:
+        content = {"anyOf": [_argument_schema(response_schema, provider_output=True), {"type": "null"}]}
+    return _closed_object({"content": content, "tool_calls": calls})
+
+
+def normalize_structured_content(content, response_schema):
+    return _without_null_placeholders(content, response_schema)
 
 
 def _without_null_placeholders(value, schema):

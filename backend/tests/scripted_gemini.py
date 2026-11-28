@@ -20,6 +20,25 @@ def fixture_prompt(*, contents, config, **_):
     return task_instructions(contents[0].parts[0].text) or config.system_instruction
 
 
+def structured_gemini(provider):
+    """Translate fixture task values to the tool calls offered by LangChain."""
+    def generate(**kwargs):
+        response = provider(**kwargs)
+        tools = kwargs["config"].tools or []
+        output_tool = next((tool.name for group in tools for tool in group.function_declarations
+                            if tool.name in {"Plan", "Assessment", "FileContent", "FileBatch"}), None)
+        if output_tool is not None:
+            content = response.candidates[0].content
+            if content.parts[0].text:
+                try:
+                    arguments = json.loads(content.parts[0].text)
+                except ValueError:
+                    return response
+                content.parts = [ScriptedGemini.tool(output_tool, arguments)]
+        return response
+    return generate
+
+
 def planned_feature(title="Addition", criteria=None, *, tests=None, implementation=None, together=False):
     return {
         "title": title, "criteria": criteria or ["add(1,2) returns 3"],
