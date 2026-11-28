@@ -9,18 +9,32 @@ from pathlib import Path
 import pytest
 
 from ai_coder.workspaces.environment import (
-    EnvironmentError, environment_initialized, mark_environment_initialized,
-    missing_npm_package, prepare_environment,
+    PackageInstallError,
+    missing_npm_package, install_approved_packages, package_reply,
 )
 
 
-def test_environment_marker_and_missing_package_classification(tmp_path):
-    assert not environment_initialized(tmp_path)
-    mark_environment_initialized(tmp_path)
-    assert environment_initialized(tmp_path)
+def test_missing_package_classification():
     assert missing_npm_package("Error: Cannot find module './add.cjs'") is None
     assert missing_npm_package("Error: Cannot find package 'jsdom' imported from test.js") == "jsdom"
     assert missing_npm_package("Error: Cannot find module '@scope/dom'") == "@scope/dom"
+
+
+def test_approval_requires_the_requested_name_and_a_pinned_version():
+    assert package_reply("@scope/dom", "approve @scope/dom@1.2.3") == "1.2.3"
+    assert package_reply("@scope/dom", "decline @scope/dom") is None
+    for answer in ("yes", "approve dom@1.2.3", "approve @scope/dom@^1.2.3"):
+        with pytest.raises(ValueError, match="Reply with approve"):
+            package_reply("@scope/dom", answer)
+
+
+def test_approval_cannot_pull_in_unapproved_manifest_dependencies(tmp_path):
+    manifest = tmp_path / "package.json"
+    original = '{"dependencies":{"other":"1.0.0"}}'
+    manifest.write_text(original)
+    with pytest.raises(PackageInstallError, match="unapproved dependency"):
+        asyncio.run(install_approved_packages(tmp_path, {"jsdom": "26.1.0"}))
+    assert manifest.read_text() == original
 
 
 def test_workspace_dependencies_install_once_and_reinstall_on_manifest_change(tmp_path, monkeypatch):
@@ -40,43 +54,39 @@ def test_workspace_dependencies_install_once_and_reinstall_on_manifest_change(tm
     npm.chmod(0o755)
     monkeypatch.setenv("PATH", str(bin_dir) + ":/usr/bin:/bin")
 
-    first = asyncio.run(prepare_environment(project, {"jsdom": "^26.1.0"}))
+    first = asyncio.run(install_approved_packages(project, {"jsdom": "26.1.0"}))
     assert first == "Workspace npm dependencies installed."
-    assert json.loads((project / "package.json").read_text())["dependencies"] == {"jsdom": "^26.1.0"}
+    assert json.loads((project / "package.json").read_text())["dependencies"] == {"jsdom": "26.1.0"}
     assert (project / "node_modules").is_dir()
     assert (project / "setup-calls.txt").read_text().splitlines() == ["install", "ci"]
-    assert asyncio.run(prepare_environment(project, {})) == "Workspace npm dependencies are ready."
+    assert asyncio.run(install_approved_packages(project, {"jsdom": "26.1.0"})) == "Workspace npm dependencies are ready."
     assert (project / "setup-calls.txt").read_text().splitlines() == ["install", "ci"]
 
     manifest = json.loads((project / "package.json").read_text())
-    manifest["dependencies"]["jsdom"] = "^27.0.0"
+    manifest["description"] = "Updated meta"
     (project / "package.json").write_text(json.dumps(manifest))
-    asyncio.run(prepare_environment(project, {}))
+    asyncio.run(install_approved_packages(project, {"jsdom": "26.1.0"}))
     assert (project / "setup-calls.txt").read_text().splitlines() == ["install", "ci", "install", "ci"]
 
     (project / "node_modules" / "jsdom").rmdir()
-    asyncio.run(prepare_environment(project, {}))
+    asyncio.run(install_approved_packages(project, {"jsdom": "26.1.0"}))
     assert (project / "setup-calls.txt").read_text().splitlines() == ["install", "ci"] * 3
 
 
 @pytest.mark.parametrize("package,version", [("bad/name", "1.0.0"), ("jsdom", "file:../shared"), ("jsdom", "https://example.com/pkg")])
 def test_environment_rejects_non_registry_dependencies(tmp_path: Path, package, version):
-    with pytest.raises(EnvironmentError, match="Unsupported npm dependency"):
-        asyncio.run(prepare_environment(tmp_path, {package: version}))
+    with pytest.raises(PackageInstallError, match="Unsupported npm dependency"):
+        asyncio.run(install_approved_packages(tmp_path, {package: version}))
 
 
-@pytest.mark.parametrize("diagnostic,repairable", [
-    ("npm error code ETARGET", True),
-    ("npm error code ENOTFOUND", False),
-    ("Exit prior to config file resolving", False),
-])
-def test_npm_host_failures_are_not_sent_to_manifest_repair(tmp_path, monkeypatch, diagnostic, repairable):
+@pytest.mark.parametrize("diagnostic", ["npm error code ETARGET", "npm error code ENOTFOUND", "Exit prior to config file resolving"])
+def test_npm_errors_are_reported_safely(tmp_path, monkeypatch, diagnostic):
     bin_dir = tmp_path / "bin"
     bin_dir.mkdir()
     npm = bin_dir / "npm"
     npm.write_text(f"#!/bin/sh\necho '{diagnostic}'\nexit 1\n")
     npm.chmod(0o755)
     monkeypatch.setenv("PATH", str(bin_dir) + ":/usr/bin:/bin")
-    with pytest.raises(EnvironmentError) as failure:
-        asyncio.run(prepare_environment(tmp_path, {"jsdom": "^26.1.0"}))
-    assert failure.value.repairable is repairable
+    with pytest.raises(PackageInstallError) as failure:
+        asyncio.run(install_approved_packages(tmp_path, {"jsdom": "26.1.0"}))
+    assert "npm install failed" in str(failure.value)

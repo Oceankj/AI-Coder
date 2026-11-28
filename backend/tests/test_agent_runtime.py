@@ -4,20 +4,19 @@
 
 import asyncio
 import json
-from contextlib import asynccontextmanager
 from langchain_core.messages import AIMessage, ToolMessage
 from langchain_core.tools import tool
 
 import pytest
 
+from scripted_gemini import planned_feature
 from ai_coder.agents import runtime as runtime_module
-from ai_coder.agents.architect import Architect
+from ai_coder.agents.planner import Planner
 from ai_coder.agents.runtime import (
-    AgentBudgetExceeded, AgentExecutionError, AgentInterrupted, AgentResponse, AgentRuntime, MAX_AGENT_TOOL_CALLS, TaskRecord,
+    AgentBudgetExceeded, AgentResponse, AgentRuntime, MAX_AGENT_TOOL_CALLS, TaskRecord,
 )
 from ai_coder.config import Provider
 from ai_coder.models import AgentRole, RunContext
-from ai_coder.llm.errors import LLMError
 from ai_coder.llm.gateway import LLMGateway
 from ai_coder.storage.records import JsonlRecords
 from ai_coder.storage.repository import FileStorage
@@ -30,7 +29,7 @@ class ScriptedGateway:
     async def complete(self, history, **options):
         self.calls.append((history, options))
         return {
-            "message": {"content": json.dumps({"reason": "Built-ins suffice", "packages": {}})},
+            "message": {"content": json.dumps({"spec": "Add integers", "features": [planned_feature()]})},
             "usage": {"inputTokens": 2, "outputTokens": 3, "totalTokens": 5},
             "model": "fixture", "resolvedModel": "fixture", "timing": {},
         }
@@ -78,10 +77,10 @@ def test_concurrent_runs_keep_provider_context_usage_and_budgets_separate(settin
 
     async def run():
         await asyncio.gather(
-            Architect(first).design_environment({"request": "First"}, task_record=TaskRecord()),
-            Architect(second).design_environment({"request": "Second"}, task_record=TaskRecord()),
+            Planner(first).specify({"request": "First"}, limit=1, task_record=TaskRecord()),
+            Planner(second).specify({"request": "Second"}, limit=1, task_record=TaskRecord()),
         )
-        await Architect(first).design_environment({"request": "First again"}, task_record=TaskRecord())
+        await Planner(first).specify({"request": "First again"}, limit=1, task_record=TaskRecord())
 
     asyncio.run(run())
     assert len({id(budget) for budget in budgets}) == 3
@@ -96,25 +95,14 @@ def test_concurrent_runs_keep_provider_context_usage_and_budgets_separate(settin
     assert len(storage.list_tasks(second_context)) == 1
 
 
-def test_runtime_rejects_writer_that_returns_without_writing(settings):
-    storage = FileStorage(settings.workspaces_root)
-    runtime, context = create_runtime(storage, settings, ScriptedGateway(), Provider.GEMINI)
-    with pytest.raises(AgentExecutionError, match="without writing"):
-        asyncio.run(runtime.execute(
-            AgentRole.CODER, "Write a file", {}, stage="Coder",
-            writable=True, use_file_tools=False, task_record=TaskRecord(),
-        ))
-    assert storage.list_tasks(context)[0].result.outcome == "failure"
-
-
 def test_runtime_does_not_infer_recording_metadata_from_model_payload(settings):
     storage = FileStorage(settings.workspaces_root)
     runtime, context = create_runtime(storage, settings, ScriptedGateway(), Provider.GEMINI)
-    asyncio.run(Architect(runtime).design_environment({
+    asyncio.run(Planner(runtime).specify({
         "taskFeature": {"not": "recording metadata"},
         "assessment": {"decision": "implementation_defect"},
         "spec": "Model input only",
-    }, task_record=TaskRecord()))
+    }, limit=1, task_record=TaskRecord()))
     task = storage.list_tasks(context)[0]
     assert task.feature is None
     assert not task.repair
@@ -124,34 +112,24 @@ def test_runtime_does_not_infer_recording_metadata_from_model_payload(settings):
 def test_scoped_role_records_lifecycle_without_explicit_metadata(settings):
     storage = FileStorage(settings.workspaces_root)
     runtime, context = create_runtime(storage, settings, ScriptedGateway(), Provider.GEMINI)
-    asyncio.run(Architect(runtime).design_environment({"request": "Use built-ins"}))
+    asyncio.run(Planner(runtime).specify({"request": "Use built-ins"}, limit=1))
     task = storage.list_tasks(context)[0]
-    assert task.role == AgentRole.ARCHITECT
+    assert task.role == AgentRole.PLANNER
     assert task.result.outcome == "success"
     assert task.feature is None and not task.repair
     assert any(event.type == "role_started" for event in storage.list_events(context))
 
 
-@pytest.mark.parametrize("provider", [Provider.GEMINI, Provider.GROQ])
-def test_partial_writes_are_reported_as_interruption_without_recovery_policy(settings, monkeypatch, provider):
+def test_file_apply_failure_keeps_written_paths(settings):
     storage = FileStorage(settings.workspaces_root)
-    runtime, context = create_runtime(storage, settings, ScriptedGateway(), provider)
-    error = LLMError(502, "FIXTURE_ERROR", "Provider interrupted")
+    runtime, context = create_runtime(storage, settings, ScriptedGateway(), Provider.GEMINI)
 
-    @asynccontextmanager
-    async def written_tools(*_args, written_paths, **_kwargs):
-        written_paths.append("partial.cjs")
-        yield []
+    def apply(_output, paths):
+        paths.append("partial.cjs")
+        raise OSError("Sensitive filesystem error")
 
-    async def fail(*_args, **_kwargs):
-        raise error
-
-    monkeypatch.setattr(runtime_module, "file_tools", written_tools)
-    monkeypatch.setattr(runtime_module, "invoke", fail)
-    with pytest.raises(AgentInterrupted) as caught:
-        asyncio.run(runtime.execute(AgentRole.CODER, "Write", {}, stage="Coder", writable=True, task_record=TaskRecord()))
-    assert caught.value.error is error
-    assert caught.value.written_paths == ["partial.cjs"]
+    with pytest.raises(OSError):
+        asyncio.run(runtime.execute(AgentRole.CODER, "Write", {}, stage="Coder", apply_output=apply))
     task = storage.list_tasks(context)[0]
     assert task.result.outcome == "failure"
     assert task.result.artifact_paths == ["partial.cjs"]

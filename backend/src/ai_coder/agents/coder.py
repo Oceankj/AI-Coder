@@ -2,40 +2,35 @@
 # Student ID: 85768427
 """Implement one feature against the spec, black-box tests and recorded failure."""
 
+from ai_coder.agents.tools import FileBatch, FileContent, request_package
 from ai_coder.models import AgentRole
 
 
 class Coder:
+    SYSTEM_PROMPT = (
+        "You are the Coder. Implement the requested behavior in workspace files within the current "
+        "task's scope with native HTML/CSS/JavaScript and Node built-ins. Preserve existing features, keep tests intact and follow the task instructions."
+    )
+
     def __init__(self, runtime):
         self.runtime = runtime
 
-    async def repair_environment(self, task, *, task_record=None):
-        response = await self.runtime.execute(
-            AgentRole.CODER,
-            "Coder environment repair. Fix only package.json dependency declarations using writeFile. "
-            "Use registry packages and explicit semver versions; no install scripts or URLs. "
-            "Do not edit tests or application code in this step.",
-            task,
-            stage="Coder environment repair", writable=True, use_file_tools=True,
-            write_only={"package.json"}, task_record=task_record,
+    async def implement(self, task, *, apply_output, task_record=None):
+        multiple = "targets" in task
+        output_instruction = (
+            "Return complete contents for every target in the same order."
+            if multiple else "Return the complete content of the target file."
         )
-        return response.output
-
-    async def implement(self, task, *, task_record=None):
         await self.runtime.execute(
-            AgentRole.CODER,
-            "Coder. Implement or repair only this feature using writeFile. "
-            "The task's tests contain actual workspace file contents. Use these tests and the latest "
-            "execution output; readFile is required for any test marked omitted before implementing. "
-            "Acceptance criteria remain required even when tests do not cover them. "
-            "Create every implementation file required by the tests "
-            "and the feature criteria, including the actual HTML entry point for a web app. "
-            "Keep package.json's test runner and module format compatible with the existing tests. "
-            "Do not add test-only application behavior or bypass failed assertions. "
-            "Each writeFile must contain the complete file, never a partial file awaiting an append. "
-            "After writing all required files, finish with a brief response and "
-            "no more tool calls. Preserve other features. Do not change tests.",
-            task,
-            stage="Coder",
-            writable=True, use_file_tools=True, task_record=task_record,
+            AgentRole.CODER, self.SYSTEM_PROMPT, task,
+            instructions="Coder. Implement or repair this feature in the specified targets. "
+            "Use the supplied tests, target contents, related files and latest check. "
+            "A target with null content is a new file. Generate it directly. "
+            "Use readFile only when necessary context is missing or marked omitted. "
+            "Preserve existing features and implement all relevant acceptance criteria. "
+            "For web apps provide working HTML and bindings in the designated files. "
+            "Keep the module format compatible, and leave test and dependency files to their owners. "
+            "Use requestPackage for an essential extra npm dependency. " + output_instruction,
+            stage="Coder", tools=[request_package], use_file_tools=True, schema=FileBatch if multiple else FileContent,
+            apply_output=apply_output, task_record=task_record,
         )

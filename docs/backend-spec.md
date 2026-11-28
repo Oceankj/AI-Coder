@@ -235,7 +235,7 @@ The orchestrator reads the latest task for each role and records its result.
 
 ### `checks.json` — real test executions
 
-Written by MCP `runChecks` after running the supported Node or Jest runner. The orchestrator
+Written by MCP `runChecks` after running the fixed Node runner. The orchestrator
 decides whether tests passed from this file only.
 
 ```json
@@ -404,7 +404,7 @@ project that points to another file inside the project is allowed.
 
 ## Download package
 
-When every feature has passed and Architect has approved the whole project, the orchestrator writes
+When every feature has passed verification, the orchestrator writes
 `artifacts/<runId>.zip` **before** marking the run completed, so a completed
 run has a fixed download. If the ZIP is missing, the download route returns
 `404 NOT_FOUND`; it does not package a later version of the current project.

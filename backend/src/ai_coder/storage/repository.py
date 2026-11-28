@@ -164,6 +164,13 @@ class FileStorage:
             return None
         return WorkspaceRecord.model_validate(_read_json(path))
 
+    def approved_packages(self, context: RunContext) -> dict[str, str]:
+        path = self.workspace_dir(context.workspace_id) / "approved-packages.json"
+        return _read_json(path) if path.is_file() else {}
+
+    def save_approved_packages(self, context: RunContext, packages: dict[str, str]) -> None:
+        _write_json(self.workspace_dir(context.workspace_id) / "approved-packages.json", packages)
+
     # --- Runs ---------------------------------------------------------------
 
     def create_run(

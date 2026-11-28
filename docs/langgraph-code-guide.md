@@ -10,35 +10,237 @@ This guide maps the running implementation to its files. For the user-facing flo
 | 1 | `backend/src/ai_coder/api/chat.py` and `agents/coordinator.py` | API composes runtime and translates HTTP input/output. `Coordinator.respond` owns the chat prompt and workspace-scoped run commands. It runs outside the TDD graph. |
 | 2 | `backend/src/ai_coder/orchestration/runs.py` and `scheduler.py` | Create or resume a run, then schedule it in the background. Runs in one workspace execute serially. |
 | 3 | `backend/src/ai_coder/orchestration/tdd.py` | Build and execute the LangGraph state machine for one run. Own transitions, repair limits, saved continuation state, and final outcome. |
-| 4 | `backend/src/ai_coder/agents/planner.py`, `architect.py`, `tester.py`, and `coder.py` | Role prompts and structured plans, diagnoses, and acceptance verdicts. Architect chooses Node dependencies and reviews the completed project. |
+| 4 | `backend/src/ai_coder/agents/planner.py`, `tester.py`, and `coder.py` | Role prompts, structured plans and test diagnoses. |
 | 5 | `agents/runtime.py`, `gateway_model.py`, `tools.py` | Execute one bounded conversation, adapt LangChain messages to the shared gateway, and expose scoped MCP tools, respectively. |
 | 6 | `backend/src/ai_coder/workspaces/environment.py` and `checks.py` | Prepare workspace-local npm dependencies with lifecycle scripts disabled, then execute the fixed Node test command. These are deterministic services, not LLM roles. |
 | 7 | `backend/src/ai_coder/llm/gateway.py`, `llm/gemini.py`, `llm/groq.py`, and `storage/repository.py` | Shared AI call recording/provider boundary and durable run data. |
 
-## How `tdd.py` fits together
+## Workflow and handoff state
 
-`TDDWorkflow.run(context)` creates a `TDDRun` for that run. `TDDRun.build_graph()` declares nodes and transitions; `execute()` loads the initial or saved continuation state, streams the graph, then packages and reports a successful run or records a blocker/failure.
+`TDDWorkflow.run(context)` creates a `TDDRun`. Read `build_graph` for the four
+nodes, then follow `plan → tests → verify (Red) → code → verify (Green)
+→ plan`. A failing verification can return to `code` or `tests`, or pause.
+When verification passes, `plan` advances the feature index. It calls Planner
+for an initial plan or a revision. After the last verified feature, it packages
+the project and records the Coordinator report.
 
-The graph state contains the spec, ordered features, current feature index, Architect environment plan and review feedback, whether Architect was consulted for this setup, most recent test execution, Tester assessment, optional clarification, and next route. This state is also the continuation saved for a blocked run.
+The table follows one addition feature. Agent input cells show the task before
+`AgentRuntime` adds `instructions` and any `outputFormat`. State output cells
+show updates that merge into the existing graph state.
 
-| Node or method | Work |
-| --- | --- |
-| `plan` | Ask the Planner for the spec and features. After clarification, revise only the current feature. |
-| `environment_gate` | Deterministically check whether this workspace has completed an Architect setup. Reuse the existing manifest when it has; call Architect on first setup. |
-| `architecture` and `environment` | Ask Architect for a structured Node dependency plan only when needed, then prepare packages inside the workspace. Environment planning receives file names and the relevant package manifest fields without MCP file tools, so it makes one bounded model decision. Final acceptance receives bounded file contents from the workflow. A setup error after bypass consults Architect; subsequent repairable errors can route to Coder within the shared repair budget. |
-| `environment_fix` | Ask the Coder to repair `package.json` after a setup failure. |
-| `tests` | Ask the Tester to write executable black-box tests for the current feature. |
-| `red` and `green` | Call the same deterministic `run_checks` service and store its result in graph state. Red runs before implementation; Green runs after each Coder change. |
-| `red_review` and `diagnose` | Ask the Tester to interpret a specific runner result. `route_assessment` checks that diagnosis against the evidence; `assess` enforces the shared repair budget and records the route. |
-| `code` | Ask the Coder to implement or repair the feature using the spec, tests, and recorded failure. |
-| `advance` | Mark the current feature complete and move to the next one. |
-| `acceptance` | Ask Architect to compare the original request with project files, environment, and recorded checks. Approve or route a specific gap to Planner, Coder, or Tester. |
-| `pause` | Save the graph state and blocker so the same run can resume after clarification. |
-| `finish` | Package the project, call `summarize_result` to summarize the recorded outcome and mark the run complete. Reporting cannot change the verdict. |
+<table>
+<thead>
+<tr><th>Step</th><th>Input</th><th>Output and next consumer</th></tr>
+</thead>
+<tbody>
+<tr>
+<th scope="row">1. Planner</th>
+<td><p>Fresh-run task</p><pre>{
+  "request": {
+    "description": "Build an adder.",
+    "requirements": [
+      "Support integer addition."
+    ]
+  },
+  "clarification": null,
+  "existingFiles": []
+}</pre><p>A current-feature revision adds <code>feature</code>, <code>previousSpec</code>, <code>previousAssessment</code>, and <code>execution</code>.</p></td>
+<td><p>Validated <code>Plan</code></p><pre>{
+  "spec": "Export add(a, b) from add.cjs.",
+  "features": [
+    {
+      "title": "Addition",
+      "criteria": [
+        "add(1, 2) returns 3"
+      ],
+      "testFiles": [
+        "add.test.js"
+      ],
+      "implementationFiles": [
+        "add.cjs"
+      ],
+      "relatedFiles": [],
+      "implementTogether": false
+    }
+  ]
+}</pre><p>The workflow sets <code>index</code> to <code>0</code> and initializes <code>execution</code> and <code>assessment</code> to empty objects.</p></td>
+</tr>
+<tr>
+<th scope="row">2. Tester writes tests</th>
+<td><pre>{
+  "spec": "Export add(a, b) from add.cjs.",
+  "feature": {
+    "title": "Addition",
+    "criteria": [
+      "add(1, 2) returns 3"
+    ],
+    "testFiles": [
+      "add.test.js"
+    ],
+    "implementationFiles": [
+      "add.cjs"
+    ],
+    "relatedFiles": [],
+    "implementTogether": false
+  },
+  "target": {
+    "path": "add.test.js",
+    "content": null
+  },
+  "relatedFiles": []
+}</pre><p>The task includes <code>approvedPackages</code>, <code>execution</code>, <code>assessment</code>, and <code>clarification</code> when present.</p></td>
+<td><p>Tester returns the full file content.</p><pre>{
+  "content": "const test = require('node:test');\nconst assert = require('node:assert/strict');\ntest('adds two integers', () =&gt; assert.equal(require('./add.cjs').add(1, 2), 3));\n"
+}</pre><p>The workflow writes the planned test file. After all test files are ready, it sets <code>phase</code> to <code>Red</code>.</p></td>
+</tr>
+<tr>
+<th scope="row">3. Red verification</th>
+<td><p>The runner uses workspace files and the current feature index. If an assertion failure needs a Tester diagnosis, the workflow sends a task like this:</p><pre>{
+  "spec": "Export add(a, b) from add.cjs.",
+  "feature": {
+    "title": "Addition",
+    "criteria": [
+      "add(1, 2) returns 3"
+    ],
+    "testFiles": [
+      "add.test.js"
+    ],
+    "implementationFiles": [
+      "add.cjs"
+    ],
+    "relatedFiles": [],
+    "implementTogether": false
+  },
+  "execution": {
+    "id": 1,
+    "command": "node --permission --allow-fs-read=&lt;project&gt; --test --test-isolation=none --test-reporter=tap \"**/*.test.js\"",
+    "startedAt": "2026-11-27T18:12:00.000Z",
+    "finishedAt": "2026-11-27T18:12:00.100Z",
+    "exitCode": 1,
+    "timedOut": false,
+    "passed": 0,
+    "failed": 1,
+    "outcome": "failed",
+    "log": "AssertionError: expected 3, received 0"
+  },
+  "clarification": null
+}</pre></td>
+<td><p>The following state update shows the branch where the workflow detects a missing implementation and classifies it directly.</p><pre>{
+  "execution": {
+    "id": 1,
+    "command": "node --permission --allow-fs-read=&lt;project&gt; --test --test-isolation=none --test-reporter=tap \"**/*.test.js\"",
+    "startedAt": "2026-11-27T18:12:00.000Z",
+    "finishedAt": "2026-11-27T18:12:00.100Z",
+    "exitCode": 1,
+    "timedOut": false,
+    "passed": 0,
+    "failed": 1,
+    "outcome": "failed",
+    "log": "Error: Cannot find module './add.cjs'"
+  },
+  "assessment": {
+    "decision": "expected_failure",
+    "reason": "The required implementation module add.cjs has not been created."
+  }
+}</pre><p>Tester diagnoses return the same <code>assessment</code> shape. The result determines whether the workflow calls Coder, repairs tests, advances an already-passing feature, or pauses.</p></td>
+</tr>
+<tr>
+<th scope="row">4. Coder implements</th>
+<td><pre>{
+  "spec": "Export add(a, b) from add.cjs.",
+  "feature": {
+    "title": "Addition",
+    "criteria": [
+      "add(1, 2) returns 3"
+    ],
+    "testFiles": [
+      "add.test.js"
+    ],
+    "implementationFiles": [
+      "add.cjs"
+    ],
+    "relatedFiles": [],
+    "implementTogether": false
+  },
+  "tests": [
+    {
+      "path": "add.test.js",
+      "content": "const test = require('node:test');\nconst assert = require('node:assert/strict');\ntest('adds two integers', () =&gt; assert.equal(require('./add.cjs').add(1, 2), 3));\n"
+    }
+  ],
+  "execution": {
+    "command": "node --permission --allow-fs-read=&lt;project&gt; --test --test-isolation=none --test-reporter=tap \"**/*.test.js\"",
+    "outcome": "failed",
+    "exitCode": 1,
+    "timedOut": false,
+    "passed": 0,
+    "failed": 1,
+    "log": "Error: Cannot find module './add.cjs'"
+  },
+  "target": {
+    "path": "add.cjs",
+    "content": null
+  },
+  "relatedFiles": []
+}</pre><p>The workflow includes <code>execution</code> when a check has run, and <code>clarification</code> and <code>approvedPackages</code> when present. Files above the shared input budget use this entry shape:</p><pre>{
+  "path": "large.test.js",
+  "omitted": "Input size limit; use readFile."
+}</pre></td>
+<td><p>Coder returns the full file content.</p><pre>{
+  "content": "exports.add = (a, b) =&gt; a + b;\n"
+}</pre><p>When Planner sets <code>implementTogether</code>, Coder receives <code>targets</code> instead of <code>target</code> and returns <code>files</code> in the same order.</p><pre>{
+  "files": [
+    {
+      "content": "&lt;button id='add'&gt;Add&lt;/button&gt;"
+    },
+    {
+      "content": "// Bind the add button.\n"
+    }
+  ]
+}</pre><p>The workflow validates the response and writes the planned paths. It sets <code>phase</code> to <code>Green</code> once all implementation targets are written.</p></td>
+</tr>
+<tr>
+<th scope="row">5. Green verification</th>
+<td><p>The fixed runner executes the workspace tests, including regression tests, against the latest implementation.</p></td>
+<td><p>A passing execution with at least one test sends this state update to <code>plan</code>. A failure updates the execution evidence and can trigger a bounded repair.</p><pre>{
+  "execution": {
+    "id": 2,
+    "command": "node --permission --allow-fs-read=&lt;project&gt; --test --test-isolation=none --test-reporter=tap \"**/*.test.js\"",
+    "startedAt": "2026-11-27T18:12:05.000Z",
+    "finishedAt": "2026-11-27T18:12:05.100Z",
+    "exitCode": 0,
+    "timedOut": false,
+    "passed": 1,
+    "failed": 0,
+    "outcome": "passed",
+    "log": "ok 1 - adds two integers\n# pass 1\n# fail 0"
+  },
+  "resume_node": "advance"
+}</pre></td>
+</tr>
+<tr>
+<th scope="row">6. Advance or finish</th>
+<td><p>The workflow uses the current <code>index</code>, ordered <code>features</code>, and the verification result.</p></td>
+<td><pre>{
+  "index": 1,
+  "execution": {},
+  "assessment": {}
+}</pre><p>If another feature remains, the workflow returns to Tester. After the last feature, it packages the project and saves the Coordinator report.</p></td>
+</tr>
+</tbody>
+</table>
 
-The first-run sequence is `plan → environment_gate → architecture → environment → tests → red → red_review → code → green → advance → acceptance`. Later runs go directly from `environment_gate` to `environment` while setup remains valid. The Red review can skip Coder only when the Tester reports adequate coverage and the recorded tests pass. Invalid tests return to `tests`. A failed Green run goes to `diagnose`, then returns to `code` or `tests` when supported by the evidence and repair budget. Environment errors can consult Architect and then route to `environment_fix`. Blockers and contradictory diagnoses pause the run. Only Architect approval after the final feature lets `execute()` package the ZIP and mark the run complete.
+`State` contains JSON-compatible planning and execution data, the current verification phase, and the saved step name. LangGraph transitions use conditional
+edges or `Command.goto`. Agent payloads are built explicitly from the fields
+above. Model task instructions and output format are added by the runtime.
+`TaskRecord` provides separate metadata for persisted task handoffs.
 
-LangGraph controls the order and routing. LangChain executes each model/tool conversation. `GatewayModel` sends every model call through `LLMGateway.complete`, which records calls and invokes the selected Gemini or Groq adapter. The graph's runner steps call `run_checks` directly. MCP file tools are scoped by role; storage records tasks, events, test executions, run status, and usage. These are separate responsibilities even when one node uses several of them.
+`run_step` saves `continuation.resume_node` and the input before the external
+operation. `resume_at` maps the saved substep to its owning graph node. The saved `file_index` identifies the pending authoring group. Older checkpoints without file targets acquire paths for pending features. Existing
+Red, Green and diagnosis checkpoints remain readable. Legacy environment
+checkpoints map to test authorship or the affected check. A legacy final-review
+checkpoint after all features passed proceeds to packaging. The selected provider and project files stay attached
+to the run.
 
 ## On-demand roles and execution
 
@@ -50,10 +252,12 @@ callback passed into each method.
 
 ```python
 tester = Tester(self.runtime)
-await tester.write_cases(self.task(state), task_record=self.task_record(state))
+await tester.write_cases(self.tester_input(state), task_record=self.task_record(state))
 ```
 
-Each role owns its prompts, output schemas and execution options. Creating the
+Each role owns one stable `SYSTEM_PROMPT`. Its task methods supply instructions,
+output schemas and allowed tools for the current invocation. Runtime puts worker
+`instructions` and `outputFormat` in the task message. Creating the
 role object makes no model request and opens no MCP connection. The runtime
 executes each invocation with a fresh conversation, budget and tool connection;
 it applies the requested output parser and write requirement. It never reads
@@ -69,10 +273,9 @@ Read these files by responsibility:
 - `agents/gateway_model.py`: translates LangChain messages and normalized gateway
   responses. It has no recorder or usage-persistence responsibility. Only the
   existing `LLMGateway` and provider adapters perform provider calls.
-- `agents/tools.py`: adapts MCP file tools, applies the supplied tool budget and
-  additional path restriction, and closes connections on leaving their scope.
-  Each role explicitly chooses whether file tools are enabled. MCP remains the
-  authority for role-specific filesystem permissions.
+- `agents/tools.py`: provides structured file outputs and the bounded
+  `readFile` fallback. The workflow and fallback reuse the same role-scoped
+  file permissions as MCP.
 - `agents/runtime.py`: creates and executes one bounded conversation, parses the
   requested output and returns the result. A provider failure after file writes
   raises `AgentInterrupted` with the safe error and written paths. Scoped tasks
@@ -93,12 +296,9 @@ calls to `usage.json`. That file is not a count of every attempted provider call
 Accounting begins with calls through the updated gateway; existing totals are
 retained without backfilling earlier direct calls.
 
-Recovery decisions stay in the workflow. `checkpoint_node` preserves the existing
-Groq-only partial-write recovery policy for authoring steps; runtime reports the
-interruption without deciding whether to proceed. The interrupted agent task is
-recorded as `outcome: failure`, even if subsequent deterministic checks allow the
-run to finish. Previously a recovered partial-write task could appear successful.
-Graph transitions and the continuation schema are unchanged.
+File authoring records a checkpoint before each model call. When a response
+fails validation or a provider interrupts the call, the run can resume at the
+pending file or coordinated group. Earlier written files can provide context.
 
 ## Chat API and Coordinator boundary
 
@@ -131,62 +331,39 @@ The workflow persists the final report through `FileStorage.complete_run`.
 
 ## Recording without scattered storage calls
 
-Agent and tool records follow execution scopes:
-
-```python
-with self._records.agent(role, prompt, stage=stage, task=task_record) as record:
-    # Execute the invocation; failure and cancellation are recorded on exit.
-    record.result = result
-```
-
-The runtime and tool adapter enter these scopes once; individual roles do not
-repeat start/result/error storage calls. Task metadata never enters the model
-conversation. Failed, interrupted or cancelled invocations now submit an explicit
-failure result with any written paths, rather than leaving a task pending. Error
-records contain safe codes or exception class names, not raw exception messages.
-The task-storage schema and record locations remain unchanged.
+`AgentRuntime.execute` submits one task result after validation, failure or
+cancellation. Written paths are retained on failure. Diagnostic events contain
+safe codes or exception class names. The file-tool adapter emits a refresh
+notification after successful writes.
 
 Business transitions remain explicit: workflow calls `FileStorage.block_run`,
 `complete_run`, `fail_run` and `record_checks`, which save the related state and
-event in the existing persistence owner. Environment, diagnosis and
-acceptance decisions still emit their own semantic events where the decision is
-made. There is no decorator, event bus or graph registry inferring business events.
+event in the existing persistence owner. Package approvals and diagnoses emit events at their respective execution points. There is no decorator, event bus or graph registry inferring business events.
 Checkpoint persistence remains in the workflow because it controls resumption.
 
 ## Tracing the Coder handoff
 
-Follow `code(state)` → `coder_input(state)` → `Coder(runtime).implement` →
-`AgentRuntime.execute` → `invoke` → `GatewayModel` → `LLMGateway.complete`.
+Follow `code(state)` → `implement(state)` → `generate_files` →
+`file_input` → `Coder.implement` → `AgentRuntime.execute` → `LLMGateway.complete`.
 
-`task_record` builds task numbering, the repair flag and previous failure for
-the durable task record. This object is passed separately from model input.
-`coder_input` assembles the model's instructions in one place:
+`file_input` reads the current target, feature tests, and planned related files
+from the workspace within an 18,000-character budget. Target content is null
+when the file does not yet exist. Files above the remaining budget are marked
+for fall-back reads. Test authors receive existing test context and the public
+interfaces from the spec. Coder receives the feature's actual test contents and
+the latest runner evidence. Both roles can request an approved extra package.
 
-- The full spec and current feature's acceptance criteria.
-- The selected test runner and actual test files read from the workspace.
-- The latest check command, outcome, counts, timeout/exit status and bounded log.
-- Clarification and acceptance feedback only when present.
-
-`coder_tests` includes complete test files in storage listing order, up to a
-shared 18,000-character content budget. There is currently no per-feature test
-file mapping, so it considers all workspace tests, including regression tests.
-Files that do not fit are listed with an explicit `omitted` reason; the Coder
-is instructed to read them through MCP before implementing. This fallback is
-prompt-based, not an enforced read prerequisite. File contents are never silently
-truncated. A file read failure blocks the step before starting the Coder.
-
-The model input omits the duplicate `taskFeature`, environment planning rationale
-and Tester diagnosis. The latest runner evidence is the repair input. Existing
-task records still retain feature numbering, the repair flag and previous failure;
-the graph retains its diagnosis and routing state. This change does not alter
-the graph's transitions or the on-disk continuation format.
+`write_outputs` checks the returned content and uses the same file authorization
+as MCP before writing the planned paths. It keeps the existing refresh event for
+the project viewer and lists written paths in the task record. Task metadata
+remains separate from the model payload.
 
 ## Readability boundaries
 
-- The graph topology lives in `build_graph`; lifecycle, error handling, and packaging stay in `execute`.
+- Start at `build_graph`, then read the node methods for their outgoing transitions. `execute` owns top-level error handling and `finish` owns packaging.
 - `route_assessment` is an evidence-only decision. `assess` applies the run's repair budget and writes the diagnostic event.
 - Each role supplies an explicit event stage to `AgentRuntime.execute`; event text does not depend on parsing prompt punctuation.
 - The graph state remains a small `TypedDict` of JSON-compatible values because blocked runs persist it. Planner and Tester model outputs use Pydantic where their structure is enforced.
 - Add a new module only when it gains a separate responsibility. A new graph node does not automatically need a new agent or a new MCP tool.
 
-The integration tests in `backend/tests/test_tdd_workflow.py` replace Google responses with deterministic fixtures while exercising the real graph, MCP processes, file writes, Node checks, clarification/resume, and download path.
+The integration tests in `backend/tests/test_tdd_workflow.py` replace Google responses with deterministic fixtures while exercising the real graph, role-scoped file writes, Node checks, clarification/resume, and download path.

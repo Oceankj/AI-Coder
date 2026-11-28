@@ -10,6 +10,7 @@ from zipfile import ZipFile
 import httpx
 import pytest
 from fastapi.testclient import TestClient
+from scripted_gemini import task_instructions, planned_feature
 
 from ai_coder.main import create_app
 from ai_coder.agents.runtime import MAX_AGENT_MODEL_CALLS
@@ -30,7 +31,7 @@ def reply(content=None, *, tool=None, arguments=None):
     })
 
 
-@pytest.mark.parametrize("stage,node", [("Tester author.", "tests"), ("Coder.", "code"), ("Architect acceptance.", "acceptance")])
+@pytest.mark.parametrize("stage,node", [("Tester author.", "tests"), ("Coder.", "code")])
 def test_rate_limit_resumes_exact_step_after_restart(settings, monkeypatch, stage, node):
     calls = []
     interrupted = False
@@ -38,28 +39,24 @@ def test_rate_limit_resumes_exact_step_after_restart(settings, monkeypatch, stag
     async def provider(_client, _url, **kwargs):
         nonlocal interrupted
         messages = kwargs["json"]["messages"]
-        prompt = messages[0]["content"]
+        prompt = task_instructions(messages[1]["content"])
         calls.append(prompt.split(".")[0])
         if prompt.startswith(stage) and not interrupted:
             interrupted = True
             return httpx.Response(429, json={"error": {"message": "fixture quota"}})
         if prompt.startswith("Planner."):
             return reply(json.dumps({"spec": "Export add from add.cjs.", "features": [
-                {"title": "Addition", "criteria": ["add(1,2) is 3"]}]}))
-        if prompt.startswith("Architect environment."):
-            return reply(json.dumps({"reason": "Node built-ins suffice.", "packages": {}}))
-        if prompt.startswith("Architect acceptance."):
-            return reply(json.dumps({"decision": "approve", "reason": "Covered by executable tests."}))
+                planned_feature()]}))
         if prompt.startswith("Coordinator report."):
             return reply("Completed addition.")
         if messages[-1]["role"] == "tool":
             return reply("File written.")
         if prompt.startswith("Tester author."):
-            return reply(tool="writeFile", arguments={"path": "add.test.js", "content":
+            return reply(json.dumps({"content":
                 "const test = require('node:test'); const assert = require('node:assert/strict');\n"
-                "test('adds', () => assert.equal(require('./add.cjs').add(1,2), 3));"})
+                "test('adds', () => assert.equal(require('./add.cjs').add(1,2), 3));"}))
         if prompt.startswith("Coder."):
-            return reply(tool="writeFile", arguments={"path": "add.cjs", "content": "exports.add = (a,b) => a+b;"})
+            return reply(json.dumps({"content": "exports.add = (a,b) => a+b;"}))
         raise AssertionError(prompt[:100])
 
     monkeypatch.setattr(httpx.AsyncClient, "post", provider)
@@ -87,9 +84,8 @@ def test_rate_limit_resumes_exact_step_after_restart(settings, monkeypatch, stag
         assert result.provider == Provider.GROQ
         assert calls[len(before)] == stage.rstrip(".")
         assert calls.count("Planner") == 1
-        assert calls.count("Architect environment") == 1
         if node != "tests":
-            assert calls.count("Tester author") == 2  # writeFile plus final acknowledgement, once
+            assert calls.count("Tester author") == 1
         assert len(app.state.storage.list_runs(ws)) == 1
 
 
@@ -101,14 +97,11 @@ def test_workspace_chat_runs_red_green_via_groq(settings, monkeypatch, post_writ
     source = "const test = require('node:test');\nconst assert = require('node:assert/strict');\ntest('adds', () => assert.equal(require('./add.cjs').add(1,2), 3));"
     transport = AsyncMock(side_effect=[
         reply(tool="startRun", arguments={"description": "Build an adder", "requirements": []}),
-        reply(json.dumps({"spec": "Export add.", "features": [{"title": "Addition", "criteria": ["add(1,2) returns 3"]}]})),
-        reply(json.dumps({"reason": "Node built-ins suffice.", "packages": {}})),
-        reply(tool="writeFile", arguments={"path": "add.test.js", "content": source}),
-        reply("Test file written."),
-        reply(tool="writeFile", arguments={"path": "add.cjs", "content": "exports.add = (a,b) => a+b;"}),
-        reply(tool="writeFile", arguments={"path": "index.html", "content": "<title>Addition</title>"}),
+        reply(json.dumps({"spec": "Export add.", "features": [planned_feature(implementation=["add.cjs", "index.html"])]})),
+        reply(json.dumps({"content": source})),
+        reply(json.dumps({"content": "exports.add = (a,b) => a+b;"})),
         post_write_error,
-        reply(json.dumps({"decision": "approve", "reason": "The tests cover addition."})),
+        reply(json.dumps({"content": "<title>Addition</title>"})),
         reply("The addition test passed."),
     ])
     monkeypatch.setattr(httpx.AsyncClient, "post", transport)
@@ -131,12 +124,19 @@ def test_workspace_chat_runs_red_green_via_groq(settings, monkeypatch, post_writ
         detail = client.get(base).json()
         assert app.state.storage.get_run(ws, body["runId"]).provider == "groq"
         assert client.get("/api/chat/config").json()["provider"] == "gemini"
+        assert detail["status"] == "blocked", detail
+        context = RunContext(ws, body["runId"])
+        assert app.state.storage.get_run(ws, body["runId"]).continuation["file_index"] == 1
+        assert not (app.state.storage.project_dir(context) / "index.html").exists()
+        client.portal.call(app.state.runs.resume, context, "Retry the remaining file.")
+        client.portal.call(app.state.scheduler.wait_idle)
+        detail = client.get(base).json()
         assert detail["status"] == "completed", detail
         assert detail["checks"]["tests"] == "passed"
         events = client.get(base + "/events").json()["events"]
         assert len([event for event in events if event["type"] == "tool_result"
                     and event["message"] == "coder → writeFile: completed"]) == 2
-        assert any(event["type"] == "agent_interrupted" and expected_code in event["message"]
+        assert any(event["type"] == "agent_failed" and expected_code in event["message"]
                    for event in events)
         with ZipFile(io.BytesIO(client.get(base + "/download").content)) as archive:
             assert {"add.test.js", "add.cjs", "index.html"} <= set(archive.namelist())
@@ -152,14 +152,12 @@ def test_workspace_chat_runs_red_green_via_groq(settings, monkeypatch, post_writ
         assert payload["messages"][0]["role"] == "system"
         for definition in payload.get("tools", []):
             assert definition["type"] == "function" and "parameters" in definition["function"]
-        if payload["messages"][0]["content"].startswith("Architect environment."):
-            assert "tools" not in payload
     records = [json.loads(row) for row in settings.llm_record_path.read_text().splitlines()]
     completed = [record for record in records if record["event"] == "completed"]
     assert len(completed) == transport.await_count - 1
     assert any(record["event"] == "failed" and record.get("errorCode") == expected_code for record in records)
     assert all(record["provider"] == "groq" and record["resolvedModel"] == "resolved-groq-model" for record in completed)
-    assert {r.get("role") for r in completed} == {None, "coordinator", "planner", "architect", "tester", "coder"}
+    assert {r.get("role") for r in completed} == {None, "coordinator", "planner", "tester", "coder"}
 
 
 def test_groq_quota_error_is_recorded_without_raw_provider_body(settings, monkeypatch):
@@ -209,9 +207,8 @@ def test_tester_repeated_read_errors_stop_before_quota_is_drained(settings, monk
     transport = AsyncMock(side_effect=[
         reply(tool="startRun", arguments={"description": "Build a todo app", "requirements": []}),
         reply(json.dumps({"spec": "Create index.html and todo tests.", "features": [
-            {"title": "Todo", "criteria": ["Adding an item displays it."]},
+            planned_feature("Todo", ["Adding an item displays it."], tests=["todo.test.js"], implementation=["index.html"]),
         ]})),
-        reply(json.dumps({"reason": "No packages needed.", "packages": {}})),
         *(reply(tool="readFile", arguments={"path": "index.html"}) for _ in range(3)),
     ])
     monkeypatch.setattr(httpx.AsyncClient, "post", transport)
@@ -228,16 +225,15 @@ def test_tester_repeated_read_errors_stop_before_quota_is_drained(settings, monk
         assert run["status"] == "blocked"
         assert "Tool calls failed 3 times" in run["error"]
         assert run["checks"]["tests"] == "not_run"
-        assert transport.await_count == 6
+        assert transport.await_count == 5
 
 
 def test_groq_rate_limit_before_any_test_file_keeps_run_resumable(settings, monkeypatch):
     transport = AsyncMock(side_effect=[
         reply(tool="startRun", arguments={"description": "Build a todo app", "requirements": []}),
         reply(json.dumps({"spec": "Create a todo app.", "features": [
-            {"title": "Todo", "criteria": ["Adding an item displays it."]},
+            planned_feature("Todo", ["Adding an item displays it."], tests=["todo.test.js"], implementation=["index.html"]),
         ]})),
-        reply(json.dumps({"reason": "No packages needed.", "packages": {}})),
         httpx.Response(429, json={"error": {"message": "quota"}}),
     ])
     monkeypatch.setattr(httpx.AsyncClient, "post", transport)
@@ -255,7 +251,7 @@ def test_groq_rate_limit_before_any_test_file_keeps_run_resumable(settings, monk
         assert detail["status"] == "blocked"
         assert detail["error"] == "Groq's quota or rate limit was reached."
         assert app.state.storage.get_run(workspace, run_id).continuation is not None
-        assert transport.await_count == 4
+        assert transport.await_count == 3
 
 
 def test_coordinator_repeated_successful_tool_calls_hit_step_limit(settings, monkeypatch):

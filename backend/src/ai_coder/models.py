@@ -29,7 +29,7 @@ from ai_coder.config import Provider
 
 class AgentRole(str, Enum):
     PLANNER = "planner"
-    ARCHITECT = "architect"
+    ARCHITECT = "architect"  # Historical task and event records.
     CODER = "coder"
     TESTER = "tester"
 

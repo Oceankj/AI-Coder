@@ -17,6 +17,8 @@ model as tool errors so it can correct the next call.
 """
 from __future__ import annotations
 
+from pathlib import Path
+from tempfile import NamedTemporaryFile
 from typing import Any
 
 from ai_coder.mcp.tools.scope import ToolScope
@@ -72,5 +74,12 @@ class FileTools:
         if location.is_dir():
             raise IsADirectoryError(f"'{path}' is a folder, not a file.")
         location.parent.mkdir(parents=True, exist_ok=True)
-        location.write_bytes(data)
+        with NamedTemporaryFile(dir=location.parent, delete=False) as temporary:
+            staged = Path(temporary.name)
+            try:
+                temporary.write(data)
+                temporary.close()
+                staged.replace(location)
+            finally:
+                staged.unlink(missing_ok=True)
         return f"Wrote {path} ({len(data)} bytes)."

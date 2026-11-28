@@ -4,6 +4,7 @@
 
 from ai_coder.config import Provider
 from ai_coder.models import RUN_STOP_REQUESTED, RunContext
+from ai_coder.workspaces.environment import package_reply
 
 
 class RunService:
@@ -21,6 +22,13 @@ class RunService:
         if not run or run.status != "blocked" or not run.continuation:
             raise ValueError("Only a blocked run can accept clarification.")
         state = {**run.continuation, "clarification": clarification}
+        if package := state.pop("requested_package", None):
+            version = package_reply(package, clarification)
+            if version is None:
+                state["resume_node"] = "plan"
+                state["clarification"] = f"The user declined {package}. Continue within the fixed stack without it."
+            else:
+                state["approved_package"] = [package, version]
         run = self.storage.update_run(
             context, status="queued", error=None, continuation=state, coordinator_report=None
         )

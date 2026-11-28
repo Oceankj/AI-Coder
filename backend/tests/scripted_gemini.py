@@ -7,21 +7,42 @@ import json
 from google.genai import types
 
 
+def task_instructions(text):
+    """Return workflow instructions from the first user message, if present."""
+    try:
+        task = json.loads(text or "")
+    except (ValueError, TypeError):
+        return ""
+    return task.get("instructions", "") if isinstance(task, dict) else ""
+
+
+def fixture_prompt(*, contents, config, **_):
+    return task_instructions(contents[0].parts[0].text) or config.system_instruction
+
+
+def planned_feature(title="Addition", criteria=None, *, tests=None, implementation=None, together=False):
+    return {
+        "title": title, "criteria": criteria or ["add(1,2) returns 3"],
+        "testFiles": tests or ["add.test.js"], "implementationFiles": implementation or ["add.cjs"],
+        "relatedFiles": [], "implementTogether": together,
+    }
+
+
 class ScriptedGemini:
     def __init__(self, block=False, second_feature=False):
         self.block = block
         self.implementations = 0
         self.spec = {
             "spec": "Export add(a,b) from add.cjs using CommonJS.",
-            "features": [{"title": "Addition", "criteria": ["add(1,2) returns 3"]}],
+            "features": [planned_feature()],
         }
 
         self.revise_test = second_feature
         if second_feature:
-            self.spec["features"].append({"title": "Adding zero", "criteria": ["add(5,0) returns 5"]})
+            self.spec["features"].append(planned_feature("Adding zero", ["add(5,0) returns 5"], tests=["zero.test.js"]))
 
     def __call__(self, *, contents, config, model):
-        prompt = config.system_instruction
+        prompt = fixture_prompt(contents=contents, config=config)
         last = contents[-1].parts[0]
         if "AI Coder Coordinator" in prompt:
             if last.function_response:
@@ -35,11 +56,11 @@ class ScriptedGemini:
         elif prompt.startswith("Coordinator report."):
             part = types.Part(text=json.loads(last.text)["summary"])
         elif prompt.startswith("Planner."):
-            part = types.Part(text=json.dumps(self.spec))
-        elif prompt.startswith("Architect environment."):
-            part = types.Part(text=json.dumps({"reason": "Node built-ins cover this project.", "packages": {}}))
-        elif prompt.startswith("Architect acceptance."):
-            part = types.Part(text=json.dumps({"decision": "approve", "reason": "The requested behavior is covered by passing tests."}))
+            task = json.loads(last.text)
+            features = self.spec["features"]
+            if "feature" in task and len(features) > 1:
+                features = [feature for feature in features if feature["title"] == task["feature"]["title"]]
+            part = types.Part(text=json.dumps({**self.spec, "features": features}))
         elif prompt.startswith("Tester diagnosis"):
             task = json.loads(last.text)
             assert task["execution"]["id"] and task["execution"]["log"]
@@ -59,35 +80,18 @@ class ScriptedGemini:
             else:
                 decision, reason = "implementation_defect", "Actual sum was 0 instead of 3."
             part = types.Part(text=json.dumps({"decision": decision, "reason": reason}))
-        elif last.function_response:
-            assert "Wrote " in last.function_response.response["result"]
-            part = types.Part(text="File written.")
         elif prompt.startswith("Tester author."):
-            zero = json.loads(last.text)["feature"]["title"] == "Adding zero"
-            filename = "zero.test.js" if zero else "add.test.js"
+            zero = json.loads(last.text)["target"]["path"] == "zero.test.js"
             source = "typo.cjs" if self.revise_test else "add.cjs"
             args, expected = ("5,0", 5) if zero else ("1,2", 3)
-            part = self.tool(
-                "writeFile",
-                {
-                    "path": filename,
-                    "content": (
-                        "const test = require('node:test');\nconst assert = require('node:assert/strict');\n"
-                        f"test('adds {args}', () => assert.equal(require('./{source}').add({args}), {expected}));\n"
-                    ),
-                },
-            )
-        elif prompt.startswith("Coder environment repair."):
-            part = self.tool("writeFile", {"path": "package.json", "content": json.dumps({
-                "name": "ai-coder-workspace", "version": "1.0.0", "private": True,
-                "dependencies": {"jsdom": "^26.1.0"},
-            })})
+            part = types.Part(text=json.dumps({"content": (
+                "const test = require('node:test');\nconst assert = require('node:assert/strict');\n"
+                f"test('adds {args}', () => assert.equal(require('./{source}').add({args}), {expected}));\n"
+            )}))
         elif prompt.startswith("Coder."):
             self.implementations += 1
             expression = "0" if self.implementations == 1 else "a + b"
-            part = self.tool(
-                "writeFile", {"path": "add.cjs", "content": f"exports.add = (a, b) => {expression};\n"}
-            )
+            part = types.Part(text=json.dumps({"content": f"exports.add = (a, b) => {expression};\n"}))
         else:
             raise AssertionError(prompt[:100])
         if part.function_call:

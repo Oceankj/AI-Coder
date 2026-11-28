@@ -104,13 +104,24 @@ unchanged. General chat history is still owned by the browser.
 
 Groq tool calls use a lower temperature and retry once when Groq reports an invalid generated tool call. A short provider-supplied rate-limit delay is retried up to twice. Tester and Coder may write multiple files within their per-step budgets. A Green failure caused by missing implementation files returns to the Coder within the repair budget.
 
-The workspace's `package.json` test script selects a supported runner: `jest` uses the locally installed Jest CLI, while an absent script or `node --test` uses Node's built-in runner. The executor does not execute arbitrary npm scripts. Both commands run only `*.test.js` under Node's project-only permission boundary, with a minimal environment and a timeout. Unsupported scripts stop environment setup with an actionable error. The runner choice is passed to Tester before it authors tests and must remain stable through each feature's Red and Green checks.
+Generated projects use native HTML, CSS and JavaScript. Red and Green always run
+`*.test.js` with Node's built-in `node:test` runner and read-only filesystem
+permissions within the workspace. Package scripts do not select the runner.
+Convert existing Jest tests to `node:test` before relying on the new workflow.
+
+The default workflow has no npm setup step. If Tester or Coder requests a
+necessary package, or Node reports a missing npm import, the run pauses. Reply
+in workspace chat with `approve <package>@<version>` (for example,
+`approve jsdom@26.1.0`) or `decline <package>`. The backend checks the actual
+user reply before installing. Installation is workspace-local with lifecycle
+scripts disabled. Approvals are kept in the workspace's `approved-packages.json`
+outside the generated project. The workflow packages the project after every feature passes verification.
 
 Each Coordinator or worker invocation is limited to 10 model calls and 12 tool calls. Three consecutive tool errors stop that step with a recorded blocker; a successful tool call resets only the consecutive-error count. These limits are in `agents/runtime.py` and apply even when calls succeed. Graph repairs remain bounded by `AI_CODER_MAX_REPAIRS`, and Node checks have their own process timeout. Rate limits and other model outages leave the run blocked with its continuation, so it can be retried after the provider recovers. Blocked reports use the recorded reason directly instead of another model call.
 
-The Tester may read `package.json` to inspect installed test dependencies but cannot read application source. During environment repair, the Coder's `writeFile` tool accepts only `package.json`; other Coder steps retain their normal implementation-file permissions.
+The Tester may read `package.json` to inspect installed test dependencies but cannot read application source. Coder writes application files. Dependency files and npm configuration are managed by the backend.
 
-Provider failures retain the interrupted graph node as well as its input in the run continuation. Retrying resumes that node, including after backend restart, without rerunning Planner or completed features. Requirement blockers still return to Planner for clarification. The Node runner recognizes absent implementation modules before asking an LLM to diagnose them. On parser failures it uses a bounded Node syntax check to identify whether the broken file belongs to Tester or Coder. Environment repairs repeat the affected Red/Green check; npm host/network errors pause instead of asking Coder to rewrite package.json. See the [workflow guide](../docs/coordinator-tdd.md) for checkpoint compatibility and limits.
+Provider failures retain the interrupted step as well as its input in the run continuation. Retrying resumes that node, including after backend restart, without rerunning Planner or completed features. Requirement blockers still return to Planner for clarification. The Node runner recognizes absent implementation modules before asking an LLM to diagnose them. On parser failures it uses a bounded Node syntax check to identify whether the broken file belongs to Tester or Coder. Package approval resumes the affected step. npm installation errors pause with a diagnostic. See the [workflow guide](../docs/coordinator-tdd.md) for checkpoint compatibility and limits.
 
 Chat supplies its own system instruction. Agent calls use the same method with
 `context=RunContext(...)` and `role=AgentRole.PLANNER` (or Coder/Tester). The
@@ -122,6 +133,8 @@ Chat calls without context do not change run totals. Failures, timeouts and
 cancellations remain in gateway diagnostics but do not add unreported usage or
 successful calls to run totals. Run storage is required for scoped gateway calls.
 Roles are created on demand, for example `Tester(runtime).write_cases(task)`.
+Each role supplies a stable system prompt. Worker methods set task-specific
+instructions, available tools and output format for each invocation.
 `agents/runtime.py` executes one bounded invocation; `agents/gateway_model.py`
 adapts LangChain to the shared gateway; `agents/tools.py` adapts scoped MCP tools.
 For scoped tasks, runtime publishes the assignment when it starts and submits one
@@ -131,7 +144,7 @@ The file tool emits a notification on a successful write for the project viewer.
 `FileStorage` operations that also append the corresponding events. Gateway owns when normalized run
 usage is recorded; the LangChain model wrapper does not record it again.
 Recording metadata is passed separately in `TaskRecord`; runtime does not infer
-it from model input. Workflow owns partial-write recovery and run outcomes.
+it from model input. Workflow prepares planned file context, writes validated file responses and resumes pending file work after an interruption.
 Chat uses that same runtime without a run context or storage. `api/chat.py`
 composes `Coordinator` with the selected provider, request ID and `RunService`;
 `agents/coordinator.py` owns only chat behavior and tools. A chat-selected run

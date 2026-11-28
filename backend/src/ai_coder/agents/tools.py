@@ -1,12 +1,38 @@
 # Author: Ching Kao
 # Student ID: 85768427
-"""Adapt scoped MCP file tools to LangChain, with bounded use."""
+"""Bounded LangChain tools and structured file responses."""
 
-from contextlib import asynccontextmanager
+from langchain_core.tools import StructuredTool, tool
+from pydantic import BaseModel, ConfigDict, Field
 
-from langchain_core.tools import StructuredTool
+from ai_coder.mcp.tools.files import FileTools
+from ai_coder.mcp.tools.scope import ToolScope
+from ai_coder.workspaces.environment import PACKAGE_NAME, PackageRequested
 
-from ai_coder.mcp.client import AgentMCPClient
+
+class FileContent(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    content: str = Field(min_length=1)
+
+
+class FileBatch(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    files: list[FileContent]
+
+
+class FileSnapshot(BaseModel):
+    path: str
+    content: str | None
+    omitted: str | None = None
+
+
+@tool("requestPackage")
+async def request_package(name: str) -> str:
+    """Pause for user approval of one essential npm package by registry name."""
+    if not PACKAGE_NAME.fullmatch(name):
+        return "Supply one npm registry package name, without a version or subpath."
+    raise PackageRequested(name)
+
 
 
 def bounded_tools(tools, budget):
@@ -30,39 +56,19 @@ def bounded_tools(tools, budget):
     return [adapt(tool) for tool in tools]
 
 
-@asynccontextmanager
-async def file_tools(settings, context, role, storage, *, budget, written_paths=None,
-                     enabled=True, write_only=None):
-    if not enabled:
-        yield []
-        return
-    allowed = {"listFiles", "readFile"}
-    if written_paths is not None:
-        allowed.add("writeFile")
-    async with AgentMCPClient(settings.workspaces_root, context, role) as client:
+def file_read_tool(storage, context, role, budget):
+    files = FileTools(ToolScope(storage, context, role))
 
-        def adapt(spec):
-            async def execute(**arguments):
-                budget.use_tool()
-                if (spec.name == "writeFile" and write_only is not None
-                        and arguments.get("path") not in write_only):
-                    budget.tool_result(spec.name, failed=True)
-                    return "Tool error: This step may write only package.json."
+    @tool("readFile")
+    async def read_file(path: str) -> str:
+        """Read essential context missing from the task through the role's file permissions."""
+        budget.use_tool()
+        try:
+            content = files.read_file(path)
+        except (OSError, ValueError) as error:
+            budget.tool_result("readFile", failed=True)
+            return f"Tool error: {error}"
+        budget.tool_result("readFile", failed=False)
+        return content
 
-                result = await client.call_tool(spec.name, arguments)
-                if spec.name == "writeFile" and not result.is_error:
-                    written_paths.append(arguments["path"])
-                    # The project viewer polls this event to refresh the file list.
-                    storage.append_event(
-                        context, "tool_result", f"{role.value} → writeFile: completed", role=role,
-                    )
-                budget.tool_result(spec.name, failed=result.is_error)
-                text = f"Tool error: {result.text}" if result.is_error else result.text
-                return text
-
-            return StructuredTool.from_function(
-                name=spec.name, description=spec.description,
-                args_schema=spec.input_schema, coroutine=execute,
-            )
-
-        yield [adapt(spec) for spec in await client.list_tools() if spec.name in allowed]
+    return read_file

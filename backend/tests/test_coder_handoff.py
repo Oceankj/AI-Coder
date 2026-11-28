@@ -4,17 +4,21 @@
 
 import json
 from dataclasses import replace
-from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
 import pytest
 from fastapi.testclient import TestClient
 from google.genai.models import AsyncModels
 
-from scripted_gemini import ScriptedGemini
+from scripted_gemini import ScriptedGemini, fixture_prompt, planned_feature
+from ai_coder.agents.tester import Tester as RoleTester
 from ai_coder.main import create_app
 from ai_coder.models import AgentRole, RunContext
-from ai_coder.orchestration.tdd import MAX_CODER_TEST_CHARS, TDDRun, WorkflowBlock
+from ai_coder.agents.runtime import AgentExecutionError
+from ai_coder.agents.tools import FileBatch, FileContent
+from ai_coder.mcp.tools.files import FileTools
+from ai_coder.mcp.tools.scope import ToolScope
+from ai_coder.orchestration.tdd import MAX_FILE_CONTEXT_CHARS, TDDRun, WorkflowBlock
 from ai_coder.storage.repository import FileStorage
 
 
@@ -34,53 +38,85 @@ def test_coder_input_contains_current_disk_tests_and_latest_evidence(coder_run):
     test_path.write_text("// Revised test", encoding="utf-8")
     state = {
         "spec": "Export add from add.cjs.", "index": 0,
-        "features": [{"title": "Addition", "criteria": ["add(1,2) returns 3"]}],
+        "features": [planned_feature()],
         "test_runner": "node:test",
         "execution": {"id": 2, "command": "node --test", "outcome": "failed", "log": "Expected 3, got 0"},
         "assessment": {"decision": "implementation_defect", "reason": "Expected 3, got 0"},
         "environment": {"packages": {}},
-        "clarification": "Integers only", "review_feedback": "Preserve other features",
+        "clarification": "Integers only",
     }
-    payload = coder_run.coder_input(state)
+    payload = handoff(coder_run, state)
     assert payload == {
-        "spec": state["spec"], "feature": state["features"][0], "testRunner": "node:test",
+        "spec": state["spec"], "feature": state["features"][0],
         "tests": [{"path": "add.test.js", "content": "// Revised test"}],
+        "target": {"path": "add.cjs", "content": None}, "relatedFiles": [],
         "execution": {"command": "node --test", "outcome": "failed", "log": "Expected 3, got 0"},
-        "clarification": "Integers only", "reviewFeedback": "Preserve other features",
+        "clarification": "Integers only",
     }
 
 
 def test_test_content_budget_keeps_whole_files_and_marks_omissions(coder_run):
     project = coder_run.storage.project_dir(coder_run.ctx)
-    (project / "a.test.js").write_text("a" * (MAX_CODER_TEST_CHARS - 1), encoding="utf-8")
+    (project / "a.test.js").write_text("a" * (MAX_FILE_CONTEXT_CHARS - 1), encoding="utf-8")
     (project / "b.test.js").write_text("bb", encoding="utf-8")
     (project / "c.test.js").write_text("c", encoding="utf-8")
-    tests = coder_run.coder_tests()
-    assert len(tests[0]["content"]) == MAX_CODER_TEST_CHARS - 1
+    state = {"spec": "Add", "index": 0, "features": [planned_feature(tests=["a.test.js", "b.test.js", "c.test.js"])]}
+    tests = handoff(coder_run, state)["tests"]
+    assert len(tests[0]["content"]) == MAX_FILE_CONTEXT_CHARS - 1
     assert tests[1]["path"] == "b.test.js"
     assert "readFile" in tests[1]["omitted"]
     assert "content" not in tests[1]
     assert tests[2]["content"] == "c"
 
 
-def test_test_read_failure_blocks_instead_of_hiding_missing_evidence(coder_run, monkeypatch):
-    monkeypatch.setattr(coder_run.storage, "list_project_files", lambda _: [SimpleNamespace(path="gone.test.js")])
-    with pytest.raises(WorkflowBlock, match="Cannot read test file gone.test.js"):
-        coder_run.coder_tests()
+def handoff(run, state):
+    files = FileTools(ToolScope(run.storage, run.ctx, AgentRole.CODER))
+    feature = state["features"][state["index"]]
+    return run.file_input(state, files, feature, feature["implementationFiles"])
+
+
+def test_test_read_failure_blocks_instead_of_hiding_evidence(coder_run):
+    project = coder_run.storage.project_dir(coder_run.ctx)
+    (project / "add.test.js").write_bytes(b"\xff")
+    state = {"spec": "Add", "index": 0, "features": [planned_feature()]}
+    with pytest.raises(WorkflowBlock, match="Cannot read planned file add.test.js"):
+        handoff(coder_run, state)
+
+
+def test_invalid_batch_does_not_write_any_target(coder_run):
+    files = FileTools(ToolScope(coder_run.storage, coder_run.ctx, AgentRole.CODER))
+    output = FileBatch(files=[FileContent(content="valid"), FileContent(content=" ")])
+    with pytest.raises(AgentExecutionError, match="output is empty"):
+        coder_run.write_outputs(files, ["add.cjs", "index.html"], output, [])
+    assert not (files.scope.project_dir / "add.cjs").exists()
 
 
 def test_coder_receives_tests_through_gateway_and_keeps_repair_records(settings, monkeypatch):
     provider = ScriptedGemini()
     inputs = []
+    tester_calls = []
 
     def generate(**kwargs):
-        if kwargs["config"].system_instruction.startswith("Coder."):
+        task_prompt = fixture_prompt(**kwargs)
+        if task_prompt.startswith(("Tester author.", "Tester diagnosis")):
+            config = kwargs["config"]
+            task = json.loads(kwargs["contents"][0].parts[0].text)
+            assert config.system_instruction == RoleTester.SYSTEM_PROMPT
+            diagnosing = task_prompt.startswith("Tester diagnosis")
+            assert bool(config.tools) != diagnosing
+            assert "outputFormat" in task
+            tester_calls.append(task_prompt.split(". ", 1)[0])
+        if task_prompt.startswith("Coder."):
             first_message = kwargs["contents"][0].parts[0]
             if first_message.text:
                 payload = json.loads(first_message.text)
                 assert payload["tests"][0]["path"] == "add.test.js"
                 assert "assert.equal" in payload["tests"][0]["content"]
                 assert not {"taskFeature", "assessment", "environment", "existingTestFiles"} & payload.keys()
+                assert payload["target"]["path"] == "add.cjs"
+                assert all(
+                    tool.name != "writeFile" for tool in kwargs["config"].tools[0].function_declarations
+                )
                 inputs.append(payload)
         return provider(**kwargs)
 
@@ -88,7 +124,7 @@ def test_coder_receives_tests_through_gateway_and_keeps_repair_records(settings,
     app = create_app(replace(settings, gemini_api_key="fixture"))
     with TestClient(app) as client:
         workspace = app.state.storage.create_workspace("Gateway handoff")
-        # Real scheduler, MCP writes and Node checks; only provider replies are scripted.
+        # Real scheduler, scoped file writes and Node checks; only provider replies are scripted.
         run = client.portal.call(app.state.runs.start, workspace.id, "Build an adder", [])
         client.portal.call(app.state.scheduler.wait_idle)
         context = RunContext(workspace.id, run.id)
@@ -98,5 +134,47 @@ def test_coder_receives_tests_through_gateway_and_keeps_repair_records(settings,
         assert [task.repair for task in tasks] == [False, True]
         assert all(task.feature.number == 1 and task.feature.total == 1 for task in tasks)
         assert tasks[1].previous_failure
+        assert any(call.startswith("Tester author") for call in tester_calls)
+        assert any(call.startswith("Tester diagnosis (Green)") for call in tester_calls)
         assert provider.implementations == 2
+        assert inputs[0]["target"]["content"] is None
+        assert "=> 0" in inputs[-1]["target"]["content"]
         assert inputs[-1]["execution"]["outcome"] == "failed"
+
+
+def test_coordinated_targets_share_one_model_call(settings, monkeypatch):
+    provider = ScriptedGemini()
+    provider.spec["features"] = [
+        planned_feature(implementation=["add.cjs", "index.html"], together=True)
+    ]
+    payloads = []
+
+    def generate(**kwargs):
+        if fixture_prompt(**kwargs).startswith("Coder."):
+            task = json.loads(kwargs["contents"][0].parts[0].text)
+            payloads.append(task)
+            assert [target["path"] for target in task["targets"]] == ["add.cjs", "index.html"]
+            assert all(target["content"] is None for target in task["targets"])
+            assert "assert.equal" in task["tests"][0]["content"]
+            reply = provider(**kwargs)
+            reply.candidates[0].content.parts[0].text = json.dumps({"files": [
+                {"content": "exports.add = (a, b) => a + b;"},
+                {"content": "<title>Addition</title>"},
+            ]})
+            return reply
+        return provider(**kwargs)
+
+    monkeypatch.setattr(AsyncModels, "generate_content", AsyncMock(side_effect=generate))
+    app = create_app(replace(settings, gemini_api_key="fixture"))
+    with TestClient(app) as client:
+        storage = app.state.storage
+        workspace = storage.create_workspace("Coordinated targets")
+        run = client.portal.call(app.state.runs.start, workspace.id, "Build an adder", [])
+        client.portal.call(app.state.scheduler.wait_idle)
+        context = RunContext(workspace.id, run.id)
+        result = storage.get_run(workspace.id, run.id)
+        assert result.status == "completed", result.error
+        assert len(payloads) == 1
+        assert (storage.project_dir(context) / "index.html").read_text() == "<title>Addition</title>"
+        tasks = [task for task in storage.list_tasks(context) if task.role == AgentRole.CODER]
+        assert tasks[0].result.artifact_paths == ["add.cjs", "index.html"]

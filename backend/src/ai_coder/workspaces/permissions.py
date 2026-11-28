@@ -10,7 +10,6 @@ This module adds the second question: "may this agent role touch it?".
 | Role    | Read                   | Write                                  |
 | ------- | ---------------------- | -------------------------------------- |
 | Planner | any project file       | nothing (it only plans)                |
-| Architect | any project file     | nothing (it reviews)                   |
 | Coder   | any project file       | application files only, never tests    |
 | Tester  | tests and package.json | test files only                        |
 
@@ -55,16 +54,20 @@ def can_read(role: AgentRole, path: str) -> bool:
     """Return True if `role` may read the file at project-relative `path`."""
     if role is AgentRole.TESTER:
         return is_test_file(path) or path == "package.json"
-    return True  # Planner, Architect and Coder may read every project file.
+    return role in (AgentRole.PLANNER, AgentRole.CODER)
 
 
 def can_write(role: AgentRole, path: str) -> bool:
     """Return True if `role` may create or overwrite the file at `path`."""
     if role is AgentRole.CODER:
-        return not is_test_file(path)
+        managed = {"package.json", "package-lock.json", "npm-shrinkwrap.json", ".npmrc",
+                   "node_modules", ".npm-home", ".npm-cache"}
+        return not is_test_file(path) and not any(
+            part in managed or part.startswith(".ai-coder-") for part in path.lower().split("/")
+        )
     if role is AgentRole.TESTER:
         return is_test_file(path)
-    return False  # Planner and Architect write no files.
+    return False
 
 
 def authorize_read(role: AgentRole, project_root: Path, path: str) -> Path:
@@ -105,9 +108,8 @@ def _denied_message(role: AgentRole, action: str, path: str) -> str:
     what_is_allowed = {
         (AgentRole.TESTER, "read"): f"The Tester may read only test files (*{TEST_FILE_SUFFIX}) and package.json.",
         (AgentRole.TESTER, "write"): f"The Tester may write only test files (*{TEST_FILE_SUFFIX}).",
-        (AgentRole.CODER, "write"): "The Coder may not change test files; fix the application code instead.",
+        (AgentRole.CODER, "write"): "The Coder may write application files only. Tests and dependency configuration are managed separately.",
         (AgentRole.PLANNER, "write"): "The Planner does not write files.",
-        (AgentRole.ARCHITECT, "write"): "The Architect does not write files.",
     }
     hint = what_is_allowed.get((role, action), "")
     return f"The {role.value} may not {action} '{path}'. {hint}".strip()

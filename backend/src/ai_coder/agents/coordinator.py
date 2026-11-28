@@ -10,6 +10,19 @@ from ai_coder.models import RunContext
 
 
 class Coordinator:
+    SYSTEM_PROMPT = (
+        "You are the AI Coder Coordinator, acting as project manager. Reply in the user's language. "
+        "Answer questions directly. Clarify ambiguous requirements. Only start a run when "
+        "the user asks for implementation. Call getRun before explaining a run failure or its "
+        "workspace files. An npm failure alone does not mean package.json is missing; use the "
+        "packageJsonExists result instead of guessing. When the user asks to retry a blocked run, "
+        "call resumeRun with that instruction. The project uses native HTML/CSS/JavaScript and node:test. "
+        "For a package blocker, relay the exact approve or decline options and call resumeRun when the user sends one. Never claim an action without its "
+        "tool result. When you have no tools and the user asks to start development, ask them to select "
+        "or create a workspace. A tool can use the selected run by default. When given recorded run "
+        "evidence and reporting instructions, summarize that evidence without invoking tools."
+    )
+
     def __init__(self, *, runtime, runs, workspace_id=None, run_id=None):
         self.runtime = runtime
         self.runs = runs
@@ -19,24 +32,9 @@ class Coordinator:
     async def respond(self, messages):
         """Return the agent response and any run action performed by its tools."""
         action = {}
-        prompt = (
-            "You are the AI Coder Coordinator, acting as project manager. Reply in the user's language. "
-            "Answer questions directly. Clarify ambiguous requirements. Only start a run when "
-            "the user asks for implementation. Call getRun before explaining a run failure or its "
-            "workspace files. An npm failure alone does not mean package.json is missing; use the "
-            "packageJsonExists result instead of guessing. When the user asks to retry a blocked run, "
-            "call resumeRun with that instruction. Keep the user's requirements, including their chosen "
-            "test runner. The Architect owns technical acceptance. Never claim an action without its "
-            "tool result."
-        )
         tools = self._tools(messages, action) if self.workspace_id else []
-        if self.workspace_id:
-            if self.run_id:
-                prompt += f" Current run: {self.run_id}."
-        else:
-            prompt += " You have no tools until a workspace is selected. For development requests ask the user to select or create a workspace."
         try:
-            response = await self.runtime.execute("coordinator", prompt, messages=messages, tools=tools)
+            response = await self.runtime.execute("coordinator", self.SYSTEM_PROMPT, messages=messages, tools=tools)
         except asyncio.CancelledError:
             if self.workspace_id and action.get("runId"):
                 await self.runs.stop(RunContext(self.workspace_id, action["runId"]))
@@ -91,6 +89,8 @@ class Coordinator:
             if not run or not clarification.strip():
                 return "A blocked run and instruction are required."
             if not action:
+                if (run.continuation or {}).get("requested_package"):
+                    clarification = next((text for role, text in reversed(messages) if role == "user"), "")
                 try:
                     run = self.runs.resume(RunContext(workspace_id, run.id), clarification)
                 except ValueError as error:

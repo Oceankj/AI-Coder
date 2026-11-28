@@ -58,7 +58,7 @@ def test_run_tools_report_manifest_and_retry_latest_blocked_run(monkeypatch, tmp
     project.mkdir()
     (project / "package.json").write_text('{"scripts":{"test":"jest"}}')
     run = SimpleNamespace(
-        id="run-1", status="blocked", active_role=None, error="npm install failed (exit 1)",
+        id="run-1", status="blocked", active_role=None, continuation=None, error="npm install failed (exit 1)",
         coordinator_report="Installation failed.", checks=SimpleNamespace(to_json=lambda: {"tests": "not_run"}),
     )
     submitted = []

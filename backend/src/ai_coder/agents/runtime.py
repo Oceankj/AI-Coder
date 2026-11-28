@@ -12,7 +12,7 @@ from langchain_core.messages import AIMessage
 from pydantic import BaseModel
 
 from ai_coder.agents.gateway_model import GatewayModel
-from ai_coder.agents.tools import bounded_tools, file_tools
+from ai_coder.agents.tools import bounded_tools, file_read_tool
 from ai_coder.llm.errors import LLMError
 from ai_coder.models import AgentRole, TaskFeature
 
@@ -66,16 +66,6 @@ class AgentExecutionError(RuntimeError):
     """An invocation did not satisfy its requested execution contract."""
 
 
-class AgentInterrupted(RuntimeError):
-    """Files were written before a provider error; the workflow decides recovery."""
-
-    def __init__(self, error, *, role, written_paths):
-        super().__init__(f"Agent interrupted ({error.code}).")
-        self.error = error
-        self.role = role
-        self.written_paths = list(written_paths)
-
-
 @dataclass
 class TaskRecord:
     """Recording metadata supplied by the caller, never inferred from model input."""
@@ -106,6 +96,16 @@ class AgentResponse:
         return {key: metadata[key] for key in ("usage", "model", "resolvedModel", "timing")}
 
 
+def _task_messages(payload, instructions, parser):
+    if instructions is not None or parser is not None:
+        payload = {**(payload or {})}
+        if instructions is not None:
+            payload["instructions"] = instructions
+        if parser is not None:
+            payload["outputFormat"] = parser.get_format_instructions()
+    return [("user", json.dumps(payload))]
+
+
 class AgentRuntime:
     """Execute independent conversations, optionally scoped to a development run."""
 
@@ -125,11 +125,13 @@ class AgentRuntime:
             budget=AgentBudget(), request_id=self.request_id,
         )
 
-    async def execute(self, role, prompt, payload=None, *, messages=None, tools=None, stage=None,
-                      schema=None, validate_output=None, writable=False, use_file_tools=False,
-                      write_only=None, task_record=None):
-        if payload is not None and messages is not None:
-            raise ValueError("Supply either a payload or conversation messages.")
+    async def execute(
+        self, role, system_prompt, payload=None, *, instructions=None, messages=None, tools=None,
+        stage=None, schema=None, validate_output=None, use_file_tools=False,
+        task_record=None, apply_output=None,
+    ):
+        if messages is not None and (payload is not None or instructions is not None or schema is not None):
+            raise ValueError("Supply either a task or conversation messages.")
         if use_file_tools and (self.context is None or self.storage is None):
             raise ValueError("Workspace file tools require a run context and storage.")
         record_task = self.context is not None and stage is not None
@@ -138,70 +140,67 @@ class AgentRuntime:
         if task_record is not None and (self.context is None or self.storage is None):
             raise ValueError("Task metadata requires a run context and storage.")
 
-        history = messages if messages is not None else [("user", json.dumps(payload))]
-        written_paths = []
         if record_task:
-            task = task_record or TaskRecord()
-            self.storage.update_run(self.context, active_role=role)
-            self.storage.append_event(self.context, "role_started", stage, role=role)
-            self.storage.publish_task(
-                self.context, role, prompt, plan=task.plan, feature=task.feature,
-                repair=task.repair, previous_failure=task.previous_failure,
-            )
+            self._start_task(role, stage, instructions or system_prompt, task_record or TaskRecord())
 
+        written_paths = []
         try:
             model = self.create_model(role)
             parser = PydanticOutputParser(pydantic_object=schema) if schema else None
-            if parser:
-                prompt += "\n" + parser.get_format_instructions()
-            async with file_tools(
-                self.settings, self.context, role, self.storage, budget=model.budget,
-                written_paths=written_paths if writable else None,
-                enabled=use_file_tools, write_only=write_only,
-            ) as workspace_tools:
-                try:
-                    messages = await invoke(
-                        model, prompt, history,
-                        [*bounded_tools(tools or [], model.budget), *workspace_tools],
-                        self.settings.agent_timeout_seconds,
-                    )
-                except LLMError as error:
-                    if not written_paths:
-                        raise
-                    raise AgentInterrupted(error, role=role, written_paths=written_paths) from error
-            if writable and not written_paths:
-                raise AgentExecutionError(
-                    f"{role.value.capitalize()} finished without writing a permitted project file."
-                )
-            summary = messages[-1].text
-            output = parser.parse(summary) if parser else summary
+            history = messages if messages is not None else _task_messages(payload, instructions, parser)
+            available = bounded_tools(tools or [], model.budget)
+            if use_file_tools:
+                available.append(file_read_tool(self.storage, self.context, role, model.budget))
+
+            replies = await invoke(
+                model, system_prompt, history, available, self.settings.agent_timeout_seconds,
+            )
+            reply = replies[-1].text
+            output = parser.parse(reply) if parser else reply
+
             if validate_output is not None:
                 validate_output(output)
+            if apply_output is not None:
+                apply_output(output, written_paths)
         except (Exception, asyncio.CancelledError) as error:
             if record_task:
                 self._record_failure(role, error, written_paths)
             raise
+
+        if record_task:
+            self._record_success(role, output, written_paths, applied=apply_output is not None)
+        return AgentResponse(output=output, messages=replies)
+
+    def _start_task(self, role, stage, instructions, task: TaskRecord):
+        self.storage.update_run(self.context, active_role=role)
+        self.storage.append_event(self.context, "role_started", stage, role=role)
+        self.storage.publish_task(
+            self.context, role, instructions, plan=task.plan, feature=task.feature,
+            repair=task.repair, previous_failure=task.previous_failure,
+        )
+
+    def _record_success(self, role, output, written_paths, *, applied):
+        features = []
+        if role == AgentRole.PLANNER:
+            features = [
+                {"title": feature.title, "description": "\n".join(feature.criteria)}
+                for feature in output.features
+            ]
+
+        if applied:
+            summary = f"Wrote {', '.join(written_paths)}."
+        elif isinstance(output, BaseModel):
+            summary = output.model_dump_json()
         else:
-            if record_task:
-                features = []
-                if role == AgentRole.PLANNER:
-                    features = [
-                        {"title": feature.title, "description": "\n".join(feature.criteria)}
-                        for feature in output.features
-                    ]
-                summary = output.model_dump_json() if isinstance(output, BaseModel) else output
-                self.storage.submit_result(
-                    self.context, role, summary=summary, artifact_paths=written_paths,
-                    outcome="success", features=features,
-                )
-            return AgentResponse(output=output, messages=messages)
+            summary = output
+        self.storage.submit_result(
+            self.context, role, summary=summary, artifact_paths=written_paths,
+            outcome="success", features=features,
+        )
 
     def _record_failure(self, role, error, written_paths):
         # Provider, parser and tool exceptions may contain secrets or model content.
-        if isinstance(error, AgentInterrupted):
-            kind = "agent_interrupted"
-            summary = f"{role.value} wrote {len(written_paths)} file(s); interrupted ({error.error.code})."
-        elif isinstance(error, asyncio.CancelledError):
+        if isinstance(error, asyncio.CancelledError):
             kind, summary = "agent_cancelled", "Agent execution cancelled."
         else:
             kind = "agent_failed"
