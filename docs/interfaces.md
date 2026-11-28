@@ -237,7 +237,7 @@ contract leaves a choice open, it decided as follows (details in the
 | Symlink escapes | A path that resolves outside the project returns `400 INVALID_PATH` |
 | Event cursor | Missing or empty `after` is 0 (as in MSW); values above 2^53 − 1 return 400 |
 | `mediaType` | Also distinguishes `.js`, `.css`, and `.md`; the frontend highlights by file name, so nothing changes visibly |
-| Event types | `queued`, `running`, `role_started`, `role_finished`, `feature_started`, `checks`, `repair`, `feature_completed`, `completed`, `failed`, `diagnosis`, `blocked`, and `tool_call` (one per MCP call) |
+| Event types | `queued`, `running`, `role_started`, `role_finished`, `feature_started`, `checks`, `repair`, `feature_completed`, `completed`, `failed`, `diagnosis`, `blocked`, and `tool_result` (successful agent file writes) |
 | Extra route | `GET /api/health` returns `{"status": "ok"}` for connectivity checks; the frontend does not use it |
 
 ## Agent MCP tools

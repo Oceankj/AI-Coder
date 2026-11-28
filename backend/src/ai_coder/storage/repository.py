@@ -191,6 +191,36 @@ class FileStorage:
         self.append_event(context, "queued", "Run queued.")
         return record
 
+    def record_checks(self, context, check, *, feature_number, phase):
+        """Save the check summary and phase event; the runner saves the execution."""
+        self.append_event(
+            context, "checks",
+            f"Feature {feature_number} {phase}: execution {check.id}, "
+            f"{check.passed} passed, {check.failed} failed ({check.outcome}).",
+        )
+        self.update_run(context, checks={"build": "not_run", "tests": check.outcome})
+
+    def block_run(self, context, reason, continuation):
+        """Persist the blocker and continuation together with its run event."""
+        self.append_event(context, "blocked", reason, role="coordinator")
+        return self.update_run(
+            context, status="blocked", active_role=None, error=reason,
+            continuation=continuation, coordinator_report=reason,
+        )
+
+    def complete_run(self, context, report):
+        """Persist the final report and completion event."""
+        self.append_event(context, "completed", report, role="coordinator")
+        return self.update_run(
+            context, status="completed", active_role=None, continuation=None, coordinator_report=report,
+        )
+
+    def fail_run(self, context, reason):
+        """Persist a workflow failure and its event."""
+        run = self.update_run(context, status="failed", error=reason, active_role=None)
+        self.append_event(context, "failed", reason)
+        return run
+
     def list_runs(self, workspace_id: str) -> list[RunRecord] | None:
         """Runs of a workspace, newest first; None if the workspace does not exist."""
         if self.get_workspace(workspace_id) is None:

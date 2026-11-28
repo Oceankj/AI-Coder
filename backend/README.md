@@ -114,7 +114,31 @@ Provider failures retain the interrupted graph node as well as its input in the 
 
 Chat supplies its own system instruction. Agent calls use the same method with
 `context=RunContext(...)` and `role=AgentRole.PLANNER` (or Coder/Tester). The
-gateway records the run and role for those calls. The workflow stores run events and usage separately.
+gateway records the run and role for those calls. Application startup wires run
+storage into the gateway once; it automatically adds each successful call's
+normalized usage directly to that run's `usage.json` through `FileStorage.add_usage`. Direct gateway
+calls are included, and callers do not supply a recorder for usage accounting.
+Chat calls without context do not change run totals. Failures, timeouts and
+cancellations remain in gateway diagnostics but do not add unreported usage or
+successful calls to run totals. Run storage is required for scoped gateway calls.
+Roles are created on demand, for example `Tester(runtime).write_cases(task)`.
+`agents/runtime.py` executes one bounded invocation; `agents/gateway_model.py`
+adapts LangChain to the shared gateway; `agents/tools.py` adapts scoped MCP tools.
+For scoped tasks, runtime publishes the assignment when it starts and submits one
+result after output validation or execution failure. Cancellation and interruption
+have their own diagnostic events. `TaskRecord` optionally enriches assignments.
+The file tool emits a notification on a successful write for the project viewer. Workflow saves tests and run transitions through the existing
+`FileStorage` operations that also append the corresponding events. Gateway owns when normalized run
+usage is recorded; the LangChain model wrapper does not record it again.
+Recording metadata is passed separately in `TaskRecord`; runtime does not infer
+it from model input. Workflow owns partial-write recovery and run outcomes.
+Chat uses that same runtime without a run context or storage. `api/chat.py`
+composes `Coordinator` with the selected provider, request ID and `RunService`;
+`agents/coordinator.py` owns only chat behavior and tools. A chat-selected run
+scopes commands but does not receive the chat's usage. Outcome summaries live
+in `TDDRun.summarize_result`, alongside run completion. The HTTP contract is unchanged.
+See the [code reading guide](../docs/langgraph-code-guide.md).
+
 LangChain handles tool calls. Workspace chat can start a run, read progress or resume a blocked run after clarification. LangGraph schedules Planner, Tester, Coder and the deterministic Node runner. Each agent request contributes its normalized usage to the run total. The Coordinator records a final report. See the [workflow and verification commands](../docs/coordinator-tdd.md).
 
 A Codex call can request one correction after a malformed or empty reply.

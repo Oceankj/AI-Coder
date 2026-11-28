@@ -15,7 +15,8 @@ from types import SimpleNamespace
 import pytest
 
 from ai_coder.mcp.tools.files import MAX_FILE_BYTES, FileTools
-from ai_coder.agents.runtime import file_tools
+from ai_coder.agents.tools import file_tools
+from ai_coder.agents.runtime import AgentBudget
 from ai_coder.mcp.tools.scope import ToolScope
 from ai_coder.models import AgentRole, RunContext
 from ai_coder.storage.repository import FileStorage
@@ -96,6 +97,7 @@ def test_environment_repair_can_write_only_package_manifest(storage, context):
     async def attempt():
         async with file_tools(
             SimpleNamespace(workspaces_root=storage.root), context, CODER, storage,
+            budget=AgentBudget(),
             written_paths=[], write_only={"package.json"},
         ) as available:
             write = next(tool for tool in available if tool.name == "writeFile")
@@ -106,6 +108,10 @@ def test_environment_repair_can_write_only_package_manifest(storage, context):
     denied, accepted = asyncio.run(attempt())
     assert "only package.json" in denied
     assert "Wrote package.json" in accepted
+    assert [(event.type, event.message) for event in storage.list_events(context)
+            if event.type in {"tool_call", "tool_result"}] == [
+        ("tool_result", "coder → writeFile: completed"),
+    ]
     assert not (storage.project_dir(context) / "index.html").exists()
 
 

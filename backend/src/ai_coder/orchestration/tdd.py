@@ -10,17 +10,14 @@ from pathlib import Path
 from typing import Literal, TypedDict
 
 from langchain_core.exceptions import OutputParserException
-from langchain_core.output_parsers import PydanticOutputParser
 from langgraph.graph import END, START, StateGraph
-from pydantic import BaseModel
 
+from ai_coder.agents.architect import Architect, ReviewDecision
+from ai_coder.agents.coder import Coder
+from ai_coder.agents.planner import Planner
+from ai_coder.agents.runtime import AgentBudgetExceeded, AgentExecutionError, AgentInterrupted, AgentRuntime, TaskRecord
 from ai_coder.config import Provider
-from ai_coder.agents.coder import implement
-from ai_coder.agents.architect import ReviewDecision, design_environment, review_project
-from ai_coder.agents.coordinator import report_result
-from ai_coder.agents.planner import Plan, specify
-from ai_coder.agents.runtime import AgentBudgetExceeded, GatewayModel, file_tools, invoke
-from ai_coder.agents.tester import Assessment, Decision, assess_execution, write_cases
+from ai_coder.agents.tester import Assessment, Decision, Tester
 from ai_coder.llm.errors import LLMError
 from ai_coder.models import RUN_STOP_REQUESTED, AgentRole, TaskFeature
 from ai_coder.workspaces.checks import TestRunnerError, run_checks, test_runner_for_project
@@ -38,6 +35,7 @@ Phase = Literal["Red", "Green"]
 GRAPH_STEPS_PER_FEATURE_OR_REPAIR = 12
 MAX_REVIEW_FILE_CHARS = 6_000
 MAX_REVIEW_TOTAL_CHARS = 18_000
+MAX_CODER_TEST_CHARS = 18_000
 
 
 class State(TypedDict, total=False):
@@ -67,77 +65,16 @@ class WorkflowBlock(Exception):
 
 class TDDRun:
     def __init__(self, storage, gateway, settings, context):
-        self.storage, self.settings, self.gateway = storage, settings, gateway
+        self.storage, self.settings = storage, settings
         self.ctx = context
-        self.provider = self.run_record().provider
+        self.runtime = AgentRuntime(
+            gateway=gateway, provider=self.run_record().provider, settings=settings,
+            context=context, storage=storage,
+        )
         self.checkpoint = None
 
     def run_record(self):
         return self.storage.get_run(self.ctx.workspace_id, self.ctx.run_id)
-
-    async def run_agent(self, role, prompt, payload, *, stage, schema=None, writable=False,
-                        use_file_tools=True, write_only=None):
-        self.storage.update_run(self.ctx, active_role=role)
-        self.storage.append_event(self.ctx, "role_started", stage, role=role)
-        model = GatewayModel(gateway=self.gateway, provider=self.provider, storage=self.storage, role=role, context=self.ctx)
-        self.storage.publish_task(
-            self.ctx,
-            role,
-            prompt,
-            plan=payload.get("spec"),
-            feature=TaskFeature.model_validate(payload["taskFeature"])
-            if "taskFeature" in payload
-            else None,
-            repair=(payload.get("assessment") or {}).get("decision")
-            in (Decision.TEST_INVALID, Decision.IMPLEMENTATION_DEFECT),
-            previous_failure=(payload.get("execution") or {}).get("log"),
-        )
-        written = [] if writable else None
-        parser = PydanticOutputParser(pydantic_object=schema) if schema else None
-        if parser:
-            prompt += "\n" + parser.get_format_instructions()
-        async with file_tools(
-            self.settings, self.ctx, role, self.storage,
-            written_paths=written,
-            enabled=use_file_tools,
-            budget=model.budget,
-            write_only=write_only,
-        ) as tools:
-            try:
-                messages = await invoke(
-                    model, prompt, [("user", json.dumps(payload))], tools, self.settings.agent_timeout_seconds
-                )
-                summary = messages[-1].text
-            except AgentBudgetExceeded as error:
-                raise WorkflowBlock(str(error)) from error
-            except LLMError as error:
-                if not (writable and written and self.provider == Provider.GROQ
-                        and error.code in {"GROQ_RATE_LIMIT", "GROQ_TOOL_CALL_INVALID", "GROQ_TIMEOUT"}):
-                    raise
-                self.storage.append_event(
-                    self.ctx, "agent_interrupted",
-                    f"{role.value} wrote {len(written)} file(s); checking project after {error.code}.", role=role,
-                )
-                summary = f"Wrote {', '.join(written)}; checking project after {error.code}."
-        if writable and not written:
-            raise WorkflowBlock(
-                f"{role.value.capitalize()} finished without writing a permitted project file."
-            )
-        result = parser.parse(summary) if parser else summary
-        features = (
-            [{"title": f.title, "description": "\n".join(f.criteria)} for f in result.features]
-            if isinstance(result, Plan)
-            else []
-        )
-        self.storage.submit_result(
-            self.ctx,
-            role,
-            summary=result.model_dump_json() if isinstance(result, BaseModel) else result,
-            artifact_paths=written or [],
-            outcome="success",
-            features=features,
-        )
-        return result
 
     async def plan(self, state):
         revising = (bool(state.get("features"))
@@ -158,7 +95,7 @@ class TDDRun:
                 execution=state.get("execution"),
             )
             limit = 1
-        plan = await specify(self.run_agent, payload, limit)
+        plan = await Planner(self.runtime).specify(payload, limit=limit, task_record=TaskRecord())
         features = [f.model_dump() for f in plan.features]
         if revising:
             features = list(state["features"])
@@ -194,14 +131,14 @@ class TDDRun:
                 }
             except (OSError, UnicodeError, json.JSONDecodeError):
                 manifest_data = {"error": "package.json is not readable JSON"}
-        plan = await design_environment(self.run_agent, {
+        plan = await Architect(self.runtime).design_environment({
             "request": self.run_record().input.to_json(),
             "spec": state["spec"],
             "features": state["features"],
             "existingFiles": [file.path for file in self.storage.list_project_files(self.ctx)],
             "packageManifest": manifest_data,
             "environmentError": state.get("environment_error"),
-        })
+        }, task_record=TaskRecord(plan=state["spec"]))
         self.storage.append_event(self.ctx, "environment_plan", plan.reason, role=AgentRole.ARCHITECT)
         return {"environment": plan.model_dump(), "environment_consulted": True,
                 "environment_repair": False}
@@ -236,15 +173,11 @@ class TDDRun:
         return {"route": "environment_fix", "environment_error": reason, "environment_return": return_to}
 
     async def environment_fix(self, state):
-        await self.run_agent(
-            AgentRole.CODER,
-            "Coder environment repair. Fix only package.json dependency declarations using writeFile. "
-            "Use registry packages and explicit semver versions; no install scripts or URLs. "
-            "Do not edit tests or application code in this step.",
-            {"spec": state["spec"], "environment": state["environment"],
-             "environmentError": state["environment_error"]},
-            stage="Coder environment repair", writable=True, write_only={"package.json"},
-        )
+        await Coder(self.runtime).repair_environment({
+            "spec": state["spec"],
+            "environment": state["environment"],
+            "environmentError": state["environment_error"],
+        }, task_record=TaskRecord(plan=state["spec"]))
         return {"environment_repair": True}
 
     def task(self, state):
@@ -252,12 +185,6 @@ class TDDRun:
         return {
             "spec": state["spec"],
             "feature": feature,
-            "taskFeature": {
-                "title": feature["title"],
-                "description": "\n".join(feature["criteria"]),
-                "number": state["index"] + 1,
-                "total": len(state["features"]),
-            },
             "execution": state.get("execution"),
             "assessment": state.get("assessment"),
             "environment": state.get("environment"),
@@ -270,7 +197,7 @@ class TDDRun:
         }
 
     async def tests(self, state):
-        await write_cases(self.run_agent, self.task(state))
+        await Tester(self.runtime).write_cases(self.task(state), task_record=self.task_record(state))
 
     async def check(self, state, phase: Phase):
         self.storage.update_run(self.ctx, active_role=None)
@@ -287,13 +214,7 @@ class TDDRun:
                 "Keep one runner for the current feature."
             )
         check = await run_checks(self.storage, self.ctx)
-        self.storage.append_event(
-            self.ctx,
-            "checks",
-            f"Feature {state['index'] + 1} {phase}: execution {check.id}, "
-            f"{check.passed} passed, {check.failed} failed ({check.outcome}).",
-        )
-        self.storage.update_run(self.ctx, checks={"build": "not_run", "tests": check.outcome})
+        self.storage.record_checks(self.ctx, check, feature_number=state["index"] + 1, phase=phase)
         result = check.to_json()
         result["log"] = check.log if len(check.log) <= 4000 else check.log[:500] + "\n…\n" + check.log[-3500:]
         if check.outcome == "failed":
@@ -377,7 +298,9 @@ class TDDRun:
                 reason=f"The required implementation module {missing} has not been created.",
             )
         else:
-            assessment = await assess_execution(self.run_agent, self.task(state), phase)
+            assessment = await Tester(self.runtime).assess_execution(
+                self.task(state), phase=phase, task_record=self.task_record(state),
+            )
         route, assessment = self.route_assessment(assessment, state, phase)
         # A failed test hook can be an incomplete test setup. Give the Tester
         # one chance to repair it; an ordinary requirement blocker still pauses.
@@ -416,8 +339,67 @@ class TDDRun:
     async def diagnose(self, state):
         return await self.assess(state, "Green")
 
+    def task_record(self, state):
+        """Build durable task metadata separately from the agent's model input."""
+        feature = state["features"][state["index"]]
+        return TaskRecord(
+            plan=state["spec"],
+            feature=TaskFeature(
+                title=feature["title"], description="\n".join(feature["criteria"]),
+                number=state["index"] + 1, total=len(state["features"]),
+            ),
+            repair=(state.get("assessment") or {}).get("decision") in (
+                Decision.TEST_INVALID, Decision.IMPLEMENTATION_DEFECT,
+            ),
+            previous_failure=(state.get("execution") or {}).get("log"),
+        )
+
     async def code(self, state):
-        await implement(self.run_agent, self.task(state))
+        await Coder(self.runtime).implement(self.coder_input(state), task_record=self.task_record(state))
+
+    def coder_input(self, state):
+        """Build the Coder's input from the current spec, actual tests and latest check."""
+        payload = {
+            "spec": state["spec"],
+            "feature": state["features"][state["index"]],
+            "testRunner": state.get("test_runner"),
+            "tests": self.coder_tests(),
+        }
+        execution = state.get("execution")
+        if execution:
+            payload["execution"] = {
+                key: execution[key]
+                for key in ("command", "outcome", "exitCode", "timedOut", "passed", "failed", "log")
+                if key in execution
+            }
+        if state.get("clarification"):
+            payload["clarification"] = state["clarification"]
+        if state.get("review_feedback"):
+            payload["reviewFeedback"] = state["review_feedback"]
+        return payload
+
+    def coder_tests(self):
+        """Attach complete test files within a shared budget; explicitly mark omissions."""
+        project = self.storage.project_dir(self.ctx)
+        remaining = MAX_CODER_TEST_CHARS
+        tests = []
+        for file in self.storage.list_project_files(self.ctx):
+            if not is_test_file(file.path):
+                continue
+            test = {"path": file.path}
+            try:
+                path = resolve_project_path(project, file.path)
+                with path.open(encoding="utf-8") as source:
+                    content = source.read(remaining + 1)
+                if len(content) > remaining:
+                    test["omitted"] = "Input size limit; read the complete file with readFile."
+                else:
+                    test["content"] = content
+                    remaining -= len(content)
+            except (OSError, UnicodeError, InvalidPathError):
+                raise WorkflowBlock(f"Cannot read test file {file.path}; Coder was not started.") from None
+            tests.append(test)
+        return tests
 
     async def advance(self, state):
         self.storage.append_event(self.ctx, "feature_completed", state["features"][state["index"]]["title"])
@@ -441,14 +423,14 @@ class TDDRun:
             if len(content) <= remaining:
                 contents[file.path] = content
                 remaining -= len(content)
-        review = await review_project(self.run_agent, {
+        review = await Architect(self.runtime).review_project({
             "request": self.run_record().input.to_json(),
             "spec": state["spec"], "features": state["features"],
             "files": [file.path for file in files],
             "fileContents": contents,
             "environment": state.get("environment_result"),
             "checks": [check.to_json() for check in self.storage.list_check_executions(self.ctx)],
-        })
+        }, task_record=TaskRecord(plan=state["spec"]))
         self.storage.append_event(self.ctx, "acceptance", f"{review.decision.value}: {review.reason}", role=AgentRole.ARCHITECT)
         if review.decision == ReviewDecision.APPROVE:
             return {"review": review.model_dump(mode="json"), "route": "advance"}
@@ -465,36 +447,31 @@ class TDDRun:
         return {"route": target, "index": 0 if target == "plan" else len(state["features"]) - 1,
                 "review_feedback": review.reason}
 
-    async def report(self, status, summary):
-        model = GatewayModel(
-            gateway=self.gateway, provider=self.provider, storage=self.storage, context=self.ctx, role="coordinator"
-        )
-        evidence = {"summary": summary, "request": self.run_record().input.description}
-        report = await report_result(model, status, evidence, self.settings.agent_timeout_seconds)
-        self.storage.append_event(self.ctx, status, report, role="coordinator")
-        return report
-
     async def pause(self, state, *, retry_node=None, reason=None):
         reason = reason or state["assessment"]["reason"]
-        self.storage.append_event(self.ctx, "blocked", reason, role="coordinator")
-        self.storage.update_run(
-            self.ctx,
-            status="blocked",
-            active_role=None,
-            error=reason,
-            continuation={**state, "resume_node": retry_node or state.get("retry_node") or "plan"},
-            coordinator_report=reason,
+        self.storage.block_run(
+            self.ctx, reason, {**state, "resume_node": retry_node or state.get("retry_node") or "plan"},
         )
 
     async def finish(self, state):
         self.storage.package_run(self.ctx)
-        report = await self.report(
-            "completed",
-            f"Completed all {len(state['features'])} planned features. All required tests passed.",
+        report = await self.summarize_result("completed", {
+            "summary": f"Completed all {len(state['features'])} planned features. All required tests passed.",
+            "request": self.run_record().input.description,
+        })
+        self.storage.complete_run(self.ctx, report)
+
+    async def summarize_result(self, status, evidence):
+        """Summarize the recorded verdict; a reporting outage cannot change it."""
+        prompt = (
+            "Coordinator report. Briefly report the recorded run outcome in the user's language. "
+            "For a blocker, state what information or action is needed. Preserve the recorded verdict."
         )
-        self.storage.update_run(
-            self.ctx, status="completed", active_role=None, continuation=None, coordinator_report=report
-        )
+        try:
+            response = await self.runtime.execute("coordinator", prompt, {"status": status, **evidence})
+            return response.output.strip() or evidence["summary"]
+        except (LLMError, AgentBudgetExceeded, TimeoutError):
+            return evidence["summary"]
 
     def checkpoint_node(self, name):
         async def execute_node(state):
@@ -502,8 +479,23 @@ class TDDRun:
             # A provider failure can then retry this step after a process restart.
             self.checkpoint = {**state, "resume_node": name}
             self.storage.update_run(self.ctx, continuation=self.checkpoint)
-            result = getattr(self, name)(state)
-            return await result if inspect.isawaitable(result) else result
+            try:
+                result = getattr(self, name)(state)
+                return await result if inspect.isawaitable(result) else result
+            except AgentInterrupted as interruption:
+                # Only these existing authoring steps may proceed to deterministic checks.
+                recoverable = (
+                    name in {"tests", "code", "environment_fix"}
+                    and self.runtime.provider == Provider.GROQ
+                    and interruption.error.code in {"GROQ_RATE_LIMIT", "GROQ_TOOL_CALL_INVALID", "GROQ_TIMEOUT"}
+                )
+                if not recoverable:
+                    raise interruption.error from interruption
+                self.storage.append_event(
+                    self.ctx, "partial_result_accepted",
+                    f"Checking written files after {interruption.error.code}.", role=interruption.role,
+                )
+                return {"environment_repair": True} if name == "environment_fix" else None
         return execute_node
 
     def build_graph(self):
@@ -546,10 +538,10 @@ class TDDRun:
                 result = snapshot
             if self.run_record().status == "blocked":
                 return
-        except (WorkflowBlock, AgentBudgetExceeded, OutputParserException) as error:
+        except (WorkflowBlock, AgentExecutionError, AgentBudgetExceeded, OutputParserException) as error:
             reason = (
                 str(error)
-                if isinstance(error, (WorkflowBlock, AgentBudgetExceeded))
+                if isinstance(error, (WorkflowBlock, AgentExecutionError, AgentBudgetExceeded))
                 else "The agent returned an unreadable plan or diagnosis."
             )
             checkpoint = self.checkpoint or result
@@ -568,8 +560,7 @@ class TDDRun:
                 if isinstance(error, LLMError) or type(error) is ValueError
                 else f"Workflow stopped ({type(error).__name__})."
             )
-            self.storage.update_run(self.ctx, status="failed", error=reason[:500], active_role=None)
-            self.storage.append_event(self.ctx, "failed", reason[:500])
+            self.storage.fail_run(self.ctx, reason[:500])
 
 
 class TDDWorkflow:

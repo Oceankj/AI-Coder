@@ -1,22 +1,21 @@
 # Author: Ching Kao
 # Student ID: 85768427
-"""LangChain agent loops backed by the application's instrumented model gateway."""
+"""Execute one bounded agent conversation; return output or interruption evidence."""
 
 import asyncio
-from contextlib import asynccontextmanager
-from typing import Any, Literal
+import json
+from dataclasses import dataclass
 
 from langchain.agents import create_agent
-from langchain_core.language_models import BaseChatModel
-from langchain_core.messages import AIMessage, SystemMessage, ToolMessage
-from langchain_core.outputs import ChatGeneration, ChatResult
-from langchain_core.tools import StructuredTool
-from langchain_core.utils.function_calling import convert_to_openai_tool
-from pydantic import Field
+from langchain_core.output_parsers import PydanticOutputParser
+from langchain_core.messages import AIMessage
+from pydantic import BaseModel
 
-from ai_coder.config import Provider
-from ai_coder.mcp.client import AgentMCPClient
-from ai_coder.models import AgentRole, RunContext
+from ai_coder.agents.gateway_model import GatewayModel
+from ai_coder.agents.tools import bounded_tools, file_tools
+from ai_coder.llm.errors import LLMError
+from ai_coder.models import AgentRole, TaskFeature
+
 
 MAX_AGENT_MODEL_CALLS = 10
 MAX_AGENT_TOOL_CALLS = 12
@@ -54,66 +53,6 @@ class AgentBudget:
             )
 
 
-class GatewayModel(BaseChatModel):
-    gateway: Any = Field(exclude=True)
-    budget: Any = Field(default_factory=AgentBudget, exclude=True)
-    provider: Provider
-    storage: Any = Field(default=None, exclude=True)
-    context: RunContext | None = None
-    role: AgentRole | Literal["coordinator"] | None = None
-    request_id: str | None = None
-
-    @property
-    def _llm_type(self):
-        return "ai-coder-gateway"
-
-    def bind_tools(self, tools, **kwargs):
-        return self.bind(tools=[convert_to_openai_tool(tool)["function"] for tool in tools])
-
-    def _generate(self, *args, **kwargs):
-        raise NotImplementedError("Use the async model interface.")
-
-    async def _agenerate(self, messages, stop=None, run_manager=None, tools=None, **kwargs):
-        self.budget.use_model()
-        instructions, history = [], []
-        for msg in messages:
-            if isinstance(msg, SystemMessage):
-                instructions.append(msg.text)
-                continue
-            item = {"role": "user", "content": msg.text}
-            if isinstance(msg, AIMessage):
-                item["role"] = "assistant"
-                if "providerContent" in msg.additional_kwargs:
-                    item["providerContent"] = msg.additional_kwargs["providerContent"]
-            elif isinstance(msg, ToolMessage):
-                item.update(role="tool", name=msg.name, toolCallId=msg.tool_call_id)
-            history.append(item)
-        response = await self.gateway.complete(
-            history,
-            system_instruction="\n".join(instructions),
-            provider=self.provider,
-            context=self.context,
-            role=self.role,
-            request_id=self.request_id,
-            tools=tools,
-        )
-        usage = response["usage"]
-        if self.storage is not None and self.context is not None:
-            self.storage.add_usage(
-                self.context,
-                input_tokens=usage["inputTokens"] or 0,
-                output_tokens=usage["outputTokens"] or 0,
-                total_tokens=usage["totalTokens"],
-            )
-        ai = AIMessage(
-            content=response["message"]["content"],
-            tool_calls=response.get("toolCalls", []),
-            additional_kwargs={k: response[k] for k in ("providerContent",) if k in response},
-            response_metadata={k: response[k] for k in ("model", "resolvedModel", "usage", "timing")},
-        )
-        return ChatResult(generations=[ChatGeneration(message=ai)])
-
-
 async def invoke(model, prompt, messages, tools, timeout):
     agent = create_agent(model=model, tools=tools, system_prompt=prompt)
     async with asyncio.timeout(timeout):
@@ -123,51 +62,152 @@ async def invoke(model, prompt, messages, tools, timeout):
     return state["messages"]
 
 
-@asynccontextmanager
-async def file_tools(settings, context, role, storage, *, written_paths=None,
-                     enabled=True, budget=None, write_only=None):
-    if not enabled or role == AgentRole.PLANNER or (role == AgentRole.TESTER and written_paths is None):
-        yield []
-        return
-    allowed = {"listFiles", "readFile"}
-    if written_paths is not None:
-        allowed.add("writeFile")
-    budget = budget or AgentBudget()
-    async with AgentMCPClient(settings.workspaces_root, context, role) as client:
+class AgentExecutionError(RuntimeError):
+    """An invocation did not satisfy its requested execution contract."""
 
-        def adapt(spec):
-            async def execute(**arguments):
-                budget.use_tool()
-                storage.append_event(context, "tool_call", f"{role.value} → {spec.name}", role=role)
-                if (spec.name == "writeFile" and write_only is not None
-                        and arguments.get("path") not in write_only):
-                    storage.append_event(context, "tool_result", f"{role.value} → writeFile: failed", role=role)
-                    budget.tool_result(spec.name, failed=True)
-                    return "Tool error: This step may write only package.json."
-                try:
-                    result = await client.call_tool(spec.name, arguments)
-                except Exception:
-                    storage.append_event(context, "tool_result", f"{role.value} → {spec.name}: failed", role=role)
-                    budget.tool_result(spec.name, failed=True)
-                    raise
-                storage.append_event(
-                    context, "tool_result",
-                    f"{role.value} → {spec.name}: {'failed' if result.is_error else 'completed'}",
-                    role=role,
-                )
-                if result.is_error:
-                    budget.tool_result(spec.name, failed=True)
-                    return f"Tool error: {result.text}"
-                budget.tool_result(spec.name, failed=False)
-                if spec.name == "writeFile":
-                    written_paths.append(arguments["path"])
-                return result.text
 
-            return StructuredTool.from_function(
-                name=spec.name,
-                description=spec.description,
-                args_schema=spec.input_schema,
-                coroutine=execute,
+class AgentInterrupted(RuntimeError):
+    """Files were written before a provider error; the workflow decides recovery."""
+
+    def __init__(self, error, *, role, written_paths):
+        super().__init__(f"Agent interrupted ({error.code}).")
+        self.error = error
+        self.role = role
+        self.written_paths = list(written_paths)
+
+
+@dataclass
+class TaskRecord:
+    """Recording metadata supplied by the caller, never inferred from model input."""
+
+    plan: str | None = None
+    feature: TaskFeature | None = None
+    repair: bool = False
+    previous_failure: str | None = None
+
+
+@dataclass
+class AgentResponse:
+    output: object
+    messages: list
+
+    @property
+    def metadata(self):
+        """Aggregate model usage, including calls whose tools returned directly."""
+        replies = [m for m in self.messages if isinstance(m, AIMessage) and "usage" in m.response_metadata]
+        if not replies:
+            raise AgentExecutionError("Agent returned no model response metadata.")
+        metadata = dict(replies[-1].response_metadata)
+        usage = [m.response_metadata["usage"] for m in replies]
+        metadata["usage"] = {
+            key: sum(value[key] for value in usage) if all(value[key] is not None for value in usage) else None
+            for key in usage[0]
+        }
+        return {key: metadata[key] for key in ("usage", "model", "resolvedModel", "timing")}
+
+
+class AgentRuntime:
+    """Execute independent conversations, optionally scoped to a development run."""
+
+    def __init__(self, *, gateway, provider, settings, context=None, storage=None, request_id=None):
+        self.gateway = gateway
+        self.settings = settings
+        self.context = context
+        self.provider = provider
+        self.storage = storage
+        self.request_id = request_id
+
+    def create_model(self, role):
+        return GatewayModel(
+            gateway=self.gateway, provider=self.provider, context=self.context,
+            # Gateway role identifies run records; unscoped conversations remain chat calls.
+            role=role if self.context is not None else None,
+            budget=AgentBudget(), request_id=self.request_id,
+        )
+
+    async def execute(self, role, prompt, payload=None, *, messages=None, tools=None, stage=None,
+                      schema=None, validate_output=None, writable=False, use_file_tools=False,
+                      write_only=None, task_record=None):
+        if payload is not None and messages is not None:
+            raise ValueError("Supply either a payload or conversation messages.")
+        if use_file_tools and (self.context is None or self.storage is None):
+            raise ValueError("Workspace file tools require a run context and storage.")
+        record_task = self.context is not None and stage is not None
+        if record_task and self.storage is None:
+            raise ValueError("Scoped agent tasks require storage for lifecycle records.")
+        if task_record is not None and (self.context is None or self.storage is None):
+            raise ValueError("Task metadata requires a run context and storage.")
+
+        history = messages if messages is not None else [("user", json.dumps(payload))]
+        written_paths = []
+        if record_task:
+            task = task_record or TaskRecord()
+            self.storage.update_run(self.context, active_role=role)
+            self.storage.append_event(self.context, "role_started", stage, role=role)
+            self.storage.publish_task(
+                self.context, role, prompt, plan=task.plan, feature=task.feature,
+                repair=task.repair, previous_failure=task.previous_failure,
             )
 
-        yield [adapt(spec) for spec in await client.list_tools() if spec.name in allowed]
+        try:
+            model = self.create_model(role)
+            parser = PydanticOutputParser(pydantic_object=schema) if schema else None
+            if parser:
+                prompt += "\n" + parser.get_format_instructions()
+            async with file_tools(
+                self.settings, self.context, role, self.storage, budget=model.budget,
+                written_paths=written_paths if writable else None,
+                enabled=use_file_tools, write_only=write_only,
+            ) as workspace_tools:
+                try:
+                    messages = await invoke(
+                        model, prompt, history,
+                        [*bounded_tools(tools or [], model.budget), *workspace_tools],
+                        self.settings.agent_timeout_seconds,
+                    )
+                except LLMError as error:
+                    if not written_paths:
+                        raise
+                    raise AgentInterrupted(error, role=role, written_paths=written_paths) from error
+            if writable and not written_paths:
+                raise AgentExecutionError(
+                    f"{role.value.capitalize()} finished without writing a permitted project file."
+                )
+            summary = messages[-1].text
+            output = parser.parse(summary) if parser else summary
+            if validate_output is not None:
+                validate_output(output)
+        except (Exception, asyncio.CancelledError) as error:
+            if record_task:
+                self._record_failure(role, error, written_paths)
+            raise
+        else:
+            if record_task:
+                features = []
+                if role == AgentRole.PLANNER:
+                    features = [
+                        {"title": feature.title, "description": "\n".join(feature.criteria)}
+                        for feature in output.features
+                    ]
+                summary = output.model_dump_json() if isinstance(output, BaseModel) else output
+                self.storage.submit_result(
+                    self.context, role, summary=summary, artifact_paths=written_paths,
+                    outcome="success", features=features,
+                )
+            return AgentResponse(output=output, messages=messages)
+
+    def _record_failure(self, role, error, written_paths):
+        # Provider, parser and tool exceptions may contain secrets or model content.
+        if isinstance(error, AgentInterrupted):
+            kind = "agent_interrupted"
+            summary = f"{role.value} wrote {len(written_paths)} file(s); interrupted ({error.error.code})."
+        elif isinstance(error, asyncio.CancelledError):
+            kind, summary = "agent_cancelled", "Agent execution cancelled."
+        else:
+            kind = "agent_failed"
+            code = error.code if isinstance(error, LLMError) else type(error).__name__
+            summary = f"Agent execution stopped ({code})."
+        self.storage.submit_result(
+            self.context, role, summary=summary, artifact_paths=written_paths, outcome="failure",
+        )
+        self.storage.append_event(self.context, kind, summary, role=role)

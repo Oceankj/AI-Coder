@@ -4,11 +4,15 @@
 
 import asyncio
 from types import SimpleNamespace
+from unittest.mock import AsyncMock
 
 import pytest
 from langchain_core.messages import AIMessage
 
-from ai_coder.agents import coordinator
+from ai_coder.agents import runtime as runtime_module
+from ai_coder.api.chat import coordinate
+from ai_coder.agents.coordinator import Coordinator
+from ai_coder.agents.runtime import AgentRuntime
 from ai_coder.config import Provider
 
 
@@ -28,7 +32,7 @@ def test_start_run_persists_original_user_messages_for_every_provider(client, mo
             "model": "fixture", "resolvedModel": "fixture", "timing": {},
         })]
 
-    monkeypatch.setattr(coordinator, "invoke", fake_invoke)
+    monkeypatch.setattr(runtime_module, "invoke", fake_invoke)
     response = client.post("/api/chat", json={
         "workspaceId": workspace_id, "provider": provider,
         "messages": [
@@ -91,8 +95,63 @@ def test_run_tools_report_manifest_and_retry_latest_blocked_run(monkeypatch, tmp
             },
         )]
 
-    monkeypatch.setattr(coordinator, "invoke", fake_invoke)
-    response = asyncio.run(coordinator.coordinate(app, body, "request-1"))
+    monkeypatch.setattr(runtime_module, "invoke", fake_invoke)
+    response = asyncio.run(coordinate(app, body, "request-1"))
     assert response["runId"] == "run-1"
     assert response["status"] == "queued"
     assert submitted == [("workspace-1", "run-1", "Try npm install again")]
+
+
+def test_chat_without_workspace_uses_runtime_without_reading_a_run(monkeypatch):
+    # Neither dependency exposes storage: constructing a chat runtime must not read a run.
+    app = SimpleNamespace(llm=object(), runs=object(), settings=SimpleNamespace(agent_timeout_seconds=10))
+    body = SimpleNamespace(
+        workspaceId=None, runId=None, provider=Provider.GEMINI,
+        messages=[SimpleNamespace(role="user", content="Hello")],
+    )
+
+    async def fake_invoke(model, prompt, messages, tools, timeout):
+        assert model.context is None and not hasattr(model, "recorder")
+        assert model.request_id == "chat-request"
+        assert not tools
+        assert messages == [("user", "Hello")]
+        return [AIMessage(content="Hello back", response_metadata={
+            "usage": {"inputTokens": 1, "outputTokens": 2, "totalTokens": 3},
+            "model": "fixture", "resolvedModel": "fixture", "timing": {},
+        })]
+
+    monkeypatch.setattr(runtime_module, "invoke", fake_invoke)
+    response = asyncio.run(coordinate(app, body, "chat-request"))
+    assert response["message"]["content"] == "Hello back"
+    assert "runId" not in response
+    assert response["usage"]["totalTokens"] == 3
+
+
+def test_cancelling_coordinator_stops_the_run_started_by_its_tool(monkeypatch):
+    async def exercise():
+        started = asyncio.Event()
+        runs = SimpleNamespace(
+            start=lambda *_args, **_kwargs: SimpleNamespace(id="new-run", status="queued"),
+            stop=AsyncMock(),
+        )
+        runtime = AgentRuntime(
+            gateway=object(), provider=Provider.GEMINI, settings=SimpleNamespace(agent_timeout_seconds=10),
+        )
+        agent = Coordinator(runtime=runtime, runs=runs, workspace_id="selected-workspace")
+
+        async def fake_invoke(model, prompt, messages, tools, timeout):
+            await tools[0].ainvoke({"description": "Build an adder", "requirements": []})
+            started.set()
+            await asyncio.Event().wait()
+
+        monkeypatch.setattr(runtime_module, "invoke", fake_invoke)
+        task = asyncio.create_task(agent.respond([("user", "Build an adder")]))
+        await asyncio.wait_for(started.wait(), 3)
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        context = runs.stop.call_args.args[0]
+        assert (context.workspace_id, context.run_id) == ("selected-workspace", "new-run")
+        runs.stop.assert_awaited_once()
+
+    asyncio.run(exercise())

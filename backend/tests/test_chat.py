@@ -190,10 +190,14 @@ def test_chat_and_agent_share_gateway_provider_and_call_records(client, settings
     client.post("/api/chat/config", json={"apiKey": "shared-secret-key"})
     chat = client.post("/api/chat", json={"messages": [{"role": "user", "content": "private-chat-message"}]})
     assert chat.status_code == 200
+    storage = client.app.state.storage
+    workspace = storage.create_workspace("Gateway accounting")
+    run = storage.create_run(workspace.id, "Plan", [])
+    context = RunContext(workspace.id, run.id)
     result = asyncio.run(client.app.state.llm.complete(
         [{"role": "user", "content": "private-agent-message"}],
         system_instruction="You are the Planner.",
-        context=RunContext("workspace-test", "run-test"), role=AgentRole.PLANNER,
+        context=context, role=AgentRole.PLANNER,
     ))
     assert result["usage"]["totalTokens"] == 10
     assert generate.await_count == 2
@@ -204,8 +208,10 @@ def test_chat_and_agent_share_gateway_provider_and_call_records(client, settings
     assert chat_record["caller"] == "chat"
     assert chat_record["requestId"] == chat.headers["x-request-id"]
     assert agent_record["caller"] == "agent"
-    assert agent_record["role"] == "planner" and agent_record["runId"] == "run-test"
-    assert agent_record["workspaceId"] == "workspace-test"
+    assert agent_record["role"] == "planner" and agent_record["runId"] == run.id
+    assert agent_record["workspaceId"] == workspace.id
+    assert storage.get_usage(context).api_calls == 1
+    assert storage.get_usage(context).total_tokens == 10
     assert agent_record["totalTokens"] == chat_record["totalTokens"] == 10
     assert agent_record["callId"] != chat_record["callId"]
     assert len(settings.chat_record_path.read_text().splitlines()) == 2

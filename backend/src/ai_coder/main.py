@@ -51,7 +51,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         Provider.GROQ: GroqAdapter(api_key=settings.groq_api_key, model=settings.groq_model,
                                   timeout_seconds=settings.groq_timeout_seconds),
         Provider.CODEX: codex,
-    }, JsonlRecords(settings.llm_record_path))
+    }, JsonlRecords(settings.llm_record_path), run_storage=storage)
     workflow = TDDWorkflow(storage, llm, settings)
     scheduler = RunScheduler(workflow)
     previews = WorkspacePreviews(settings.cors_origins)

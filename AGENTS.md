@@ -23,9 +23,11 @@ The user values simple designs, clear ownership, and reuse of existing boundarie
   the configured adapter (`GeminiAdapter` or `GroqAdapter`) → provider API. Only
   the adapter calls its provider. The user selects Gemini or Groq in the chat UI.
   Each run retains the provider selected when it started.
-- `RunRecorder` owns generation-run events and totals; it is not an AI client.
-  Per-run accounting should consume normalized gateway results rather than
-  implement another provider-call or token-counting path.
+- Gateway records model calls and passes normalized usage to storage for run
+  totals. Agent execution records the validated task outcome, and successful file
+  writes notify the project viewer. The workflow
+  owns run transitions and test results. Do not pass a cross-layer recorder
+  through callers or introduce another provider-call/token-counting path.
 - Record AI calls at the shared gateway so callers outside HTTP are covered.
   HTTP access/request records are a separate concern; correlate them with IDs.
 - Do not claim placeholder agents use Gemini or MCP. State exactly which paths
@@ -39,6 +41,9 @@ The user values simple designs, clear ownership, and reuse of existing boundarie
 - Do not introduce a reusable step framework just to launch two services.
 - Avoid duplicate mechanisms, unnecessary layers, and one-function forwarding
   modules without a clear ownership or reuse benefit.
+- Keep execution paths easy for the user to trace. Use descriptive functions,
+  explicit inputs and straightforward control flow; document the reading order
+  when changing agent handoffs. Keep recording metadata separate from model input.
 - Use Enum/StrEnum for shared, named closed sets (such as supported env names),
   rather than duplicating string lists between configuration and tests.
 - Prefer named options when a factory has several settings. Large handler

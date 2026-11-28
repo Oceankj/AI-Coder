@@ -18,7 +18,7 @@ from fastapi.testclient import TestClient
 from scripted_gemini import ScriptedGemini
 
 from ai_coder.main import create_app
-from ai_coder.agents.tester import Assessment, Decision, write_cases
+from ai_coder.agents.tester import Assessment, Decision, Tester as RoleTester
 from ai_coder.orchestration.tdd import TDDRun
 from ai_coder.models import RunContext
 
@@ -88,10 +88,10 @@ def test_red_node_esm_missing_implementation_routes_to_coder(settings, monkeypat
         def append_event(self, *_args, **_kwargs):
             pass
 
-    async def invalid(*_args):
+    async def invalid(*_args, **_kwargs):
         return Assessment(decision=Decision.TEST_INVALID, reason="The import failed before assertions.")
 
-    monkeypatch.setattr("ai_coder.orchestration.tdd.assess_execution", invalid)
+    monkeypatch.setattr("ai_coder.agents.tester.Tester.assess_execution", invalid)
     runner = TDDRun(Storage(), None, settings, RunContext("ws", "run"))
     state = {
         "spec": "Build a todo app with a JavaScript module.", "index": 0,
@@ -113,8 +113,9 @@ def test_tester_prompt_matches_the_runner_selected_by_environment():
     async def capture(_role, prompt, _task, **_options):
         prompts.append(prompt)
 
-    asyncio.run(write_cases(capture, {"testRunner": "jest", "existingTestFiles": ["old.test.js"]}))
-    asyncio.run(write_cases(capture, {"testRunner": "node:test", "existingTestFiles": []}))
+    tester = RoleTester(SimpleNamespace(execute=capture))
+    asyncio.run(tester.write_cases({"testRunner": "jest", "existingTestFiles": ["old.test.js"]}))
+    asyncio.run(tester.write_cases({"testRunner": "node:test", "existingTestFiles": []}))
     assert "Use Jest test/expect APIs" in prompts[0]
     assert "do not import node:test" in prompts[0]
     assert "Use node:test" in prompts[1]
@@ -146,10 +147,10 @@ def test_red_missing_specified_module_routes_to_coder(settings, monkeypatch, tmp
         def append_event(self, *_args, **_kwargs):
             pass
 
-    async def invalid(*_args):
+    async def invalid(*_args, **_kwargs):
         return Assessment(decision=Decision.TEST_INVALID, reason="The module could not be imported.")
 
-    monkeypatch.setattr("ai_coder.orchestration.tdd.assess_execution", invalid)
+    monkeypatch.setattr("ai_coder.agents.tester.Tester.assess_execution", invalid)
     runner = TDDRun(Storage(), None, settings, RunContext("ws", "run"))
     state = {
         "spec": "Create add.cjs exporting add.", "index": 0,
@@ -410,10 +411,10 @@ def test_red_blocker_gets_one_test_harness_repair_before_pausing(monkeypatch):
         def list_project_files(self, _context):
             return []
 
-    async def blocked(*_args):
+    async def blocked(*_args, **_kwargs):
         return Assessment(decision=Decision.BLOCKED, reason="document.addEventListener is not a function")
 
-    monkeypatch.setattr("ai_coder.orchestration.tdd.assess_execution", blocked)
+    monkeypatch.setattr("ai_coder.agents.tester.Tester.assess_execution", blocked)
     storage = Storage()
     runner = TDDRun(storage, None, SimpleNamespace(max_repairs=3), RunContext("ws", "run"))
     state = {
@@ -479,7 +480,12 @@ def test_chat_to_verified_download(settings, monkeypatch):
         assert {e["role"] for e in events if e["type"] == "role_started"} == {"planner", "architect", "tester", "coder"}
         assert any(e["type"] == "environment_ready" for e in events)
         assert any(e["type"] == "acceptance" and e["message"].startswith("approve:") for e in events)
-        assert all(e["role"] in {"tester", "coder"} for e in events if e["type"] == "tool_call")
+        assert not any(e["type"] == "tool_call" for e in events)
+        writes = [e for e in events if e["type"] == "tool_result"]
+        assert writes and all(
+            e["role"] in {"tester", "coder"} and e["message"].endswith("→ writeFile: completed")
+            for e in writes
+        )
         assert all("role" not in e for e in events if e["type"] == "checks")
         assert any(e["type"] == "diagnosis" and "expected_failure" in e["message"] for e in events)
         with ZipFile(io.BytesIO(client.get(base + "/download").content)) as archive:
@@ -542,6 +548,9 @@ def test_invalid_plan_stops_before_implementation(settings, monkeypatch, titles,
         assert result["status"] == status and result["error"]
         assert result["activeRole"] is None and result["checks"]["tests"] == "not_run"
         assert provider.implementations == 0
+        tasks = app.state.storage.list_tasks(RunContext(ws, run))
+        assert len(tasks) == 1
+        assert tasks[0].result.outcome == "failure"
 
 
 def test_planner_timeout_releases_workspace_and_shutdown_cancels_next_run(settings, monkeypatch):

@@ -11,12 +11,15 @@ from ai_coder.llm.adapter import ModelAdapter
 from ai_coder.llm.errors import LLMError
 from ai_coder.models import AICallCaller, AICallEvent, AgentRole, RunContext
 from ai_coder.storage.records import JsonlRecords
+from ai_coder.storage.repository import FileStorage
 
 
 class LLMGateway:
-    def __init__(self, adapters: dict[Provider, ModelAdapter], records: JsonlRecords):
+    def __init__(self, adapters: dict[Provider, ModelAdapter], records: JsonlRecords,
+                 *, run_storage: FileStorage | None = None):
         self._adapters = adapters
         self._records = records
+        self._run_storage = run_storage
 
     async def configuration(self, provider: Provider) -> dict:
         return await self._adapters[provider].configuration()
@@ -34,6 +37,8 @@ class LLMGateway:
     ) -> dict:
         if (context is None) != (role is None):
             raise ValueError("Agent model calls require both run context and role.")
+        if context is not None and self._run_storage is None:
+            raise ValueError("Run model calls require gateway run storage for usage accounting.")
         adapter = self._adapters[provider]
         call_id = uuid4().hex
         fields = {
@@ -66,6 +71,12 @@ class LLMGateway:
             "durationMs": round((perf_counter() - started) * 1000, 2),
             "resolvedModel": result["resolvedModel"], **result["timing"], **result["usage"],
         })
+        if context is not None:
+            usage = result["usage"]
+            self._run_storage.add_usage(
+                context, input_tokens=usage["inputTokens"] or 0,
+                output_tokens=usage["outputTokens"] or 0, total_tokens=usage["totalTokens"],
+            )
         return result
 
     async def _failure(self, fields: dict, error: LLMError, started: float) -> None:
