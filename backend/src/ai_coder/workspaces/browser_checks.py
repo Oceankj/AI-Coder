@@ -2,6 +2,7 @@
 
 import asyncio
 from datetime import datetime, timezone
+from typing import NamedTuple
 from urllib.parse import unquote, urlsplit
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
@@ -13,6 +14,12 @@ from ai_coder.workspaces.service import validate_relative_path
 BROWSER_CHECK_COMMAND = "Headless Chrome checks"
 CHECK_ORIGIN = "http://workspace.test"
 CHECK_TIMEOUT_SECONDS = 30
+
+
+class BrowserObservation(NamedTuple):
+    passed: bool
+    message: str
+    missing_selector: str | None = None
 
 
 class ComputedStyleCheck(BaseModel):
@@ -65,14 +72,17 @@ async def run_browser_checks(storage, context, plans):
     started_at = format_timestamp(datetime.now(timezone.utc))
     passed = failed = 0
     timed_out = False
+    missing_selectors = []
     try:
         async with asyncio.timeout(CHECK_TIMEOUT_SECONDS):
             observations = await _observe(storage.project_dir(context), plans)
         rows = []
-        for ok, message in observations:
+        for ok, message, missing_selector in observations:
             passed += int(ok)
             failed += int(not ok)
             rows.append(f"{'ok' if ok else 'not ok'} - {message}")
+            if missing_selector:
+                missing_selectors.append(missing_selector)
         exit_code, log = int(bool(failed)), "\n".join(rows)
     except TimeoutError:
         exit_code, timed_out, log = None, True, "Headless Chrome checks timed out."
@@ -81,6 +91,7 @@ async def run_browser_checks(storage, context, plans):
     return storage.append_check_execution(
         context, command=BROWSER_CHECK_COMMAND, exit_code=exit_code, timed_out=timed_out,
         passed=passed, failed=failed, log=log, started_at=started_at,
+        missing_selectors=list(dict.fromkeys(missing_selectors)),
     )
 
 
@@ -130,7 +141,7 @@ async def _observe(project, plans):
                 page = await isolated.new_page()
                 response = await page.goto(CHECK_ORIGIN, wait_until="load", timeout=CHECK_TIMEOUT_SECONDS * 1000)
                 if response is None or not response.ok:
-                    return [(False, "Browser entry page index.html could not be loaded.")]
+                    return [BrowserObservation(False, "Browser entry page index.html could not be loaded.")]
                 return await _read_observations(page, plans)
     except Error:
         raise BrowserCheckUnavailable("Headless Chrome could not finish loading or inspect the workspace page.") from None
@@ -141,12 +152,16 @@ async def _read_observations(page, plans):
     for plan in plans:
         observed = await page.evaluate(_OBSERVE_STYLES, plan.model_dump())
         for path, loaded in zip(plan.stylesheets, observed["stylesheets"], strict=True):
-            results.append((loaded, f"Stylesheet {path} {'loaded' if loaded else 'did not load'}."))
+            results.append(BrowserObservation(loaded, f"Stylesheet {path} {'loaded' if loaded else 'did not load'}."))
         for check, result in zip(plan.computedStyles, observed["computed"], strict=True):
             if result.get("invalidSelector"):
                 raise BrowserCheckUnavailable(f"Browser plan contains an invalid CSS selector: {check.selector!r}.")
             value = result["value"]
+            if value is None:
+                results.append(BrowserObservation(False, f"Selector {check.selector!r} matched no elements.", check.selector))
+                continue
             expected = ", ".join(map(repr, check.allowedValues))
-            results.append((value in check.allowedValues,
-                            f"{check.selector} {check.property}: expected {expected}, observed {value!r}."))
+            results.append(BrowserObservation(
+                value in check.allowedValues, f"{check.selector} {check.property}: expected {expected}, observed {value!r}.",
+            ))
     return results

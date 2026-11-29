@@ -435,6 +435,7 @@ class FileStorage:
         passed: int,
         failed: int,
         log: str,
+        missing_selectors: list[str] | None = None,
         started_at: str | None = None,
         finished_at: str | None = None,
     ) -> CheckExecution:
@@ -464,6 +465,7 @@ class FileStorage:
                 if exit_code == 0 and not timed_out and passed > 0 and failed == 0
                 else "failed",
                 log=log[-MAX_CHECK_LOG_CHARS:],
+                missing_selectors=missing_selectors or [],
             )
             _write_json(
                 path, {"executions": [e.to_json() for e in [*executions, execution]]}

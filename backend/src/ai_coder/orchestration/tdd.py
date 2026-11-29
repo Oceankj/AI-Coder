@@ -48,6 +48,7 @@ class State(TypedDict, total=False):
     phase: Phase
     file_index: int
     browser_starter: bool
+    existing_files: list[str]
 
 
 def needs_file_plan(features):
@@ -84,8 +85,8 @@ class TDDRun:
         payload = {
             "request": self.run_record().input.to_json(),
             "clarification": state.get("clarification"),
-            "existingFiles": [file.path for file in self.storage.list_project_files(self.ctx)],
         }
+        existing_paths = [file.path for file in self.storage.list_project_files(self.ctx)]
         limit = self.settings.max_features
         if legacy:
             payload.update(pendingFeatures=pending, previousSpec=state["spec"])
@@ -96,7 +97,12 @@ class TDDRun:
                 previousAssessment=state.get("assessment"), execution=state.get("execution"),
             )
             limit = 1
-        plan = await Planner(self.runtime).specify(payload, limit=limit, task_record=TaskRecord())
+        context_files = None
+        if existing_paths:
+            context_files = FileTools(ToolScope(self.storage, self.ctx, AgentRole.PLANNER))
+        plan = await Planner(self.runtime).specify(
+            payload, limit=limit, existing_paths=existing_paths, project_files=context_files, task_record=TaskRecord(),
+        )
         features = [feature.model_dump(exclude_none=True) for feature in plan.features]
         if legacy:
             features = previous[:index] + [
@@ -113,12 +119,16 @@ class TDDRun:
             "spec": spec,
             "features": features,
             "browser_starter": state.get("browser_starter", False) or (
-                plan.is_browser_app and "index.html" not in payload["existingFiles"]
+                plan.is_browser_app and "index.html" not in existing_paths
             ),
             "index": index if revising else 0,
             "assessment": {},
             "execution": {},
             "file_index": 0,
+            "existing_files": state.get("existing_files", [
+                path for path in existing_paths
+                if not state.get("browser_starter") or path not in BROWSER_STARTER_FILES
+            ]),
         }
 
     def feature_input(self, state):
@@ -281,14 +291,15 @@ class TDDRun:
 
     @staticmethod
     def upcoming_implementation_files(state: State) -> set[str]:
-        finished_or_current = {
+        available = {
             path for feature in state["features"][:state["index"] + 1]
             for path in feature.get("implementationFiles", [])
         }
+        available.update(state.get("existing_files", []))
         return {
             path for feature in state["features"][state["index"] + 1:]
             for path in feature.get("implementationFiles", [])
-        } - finished_or_current
+        } - available
 
     async def assess(self, state: State, phase: Phase):
         check = state["execution"]
@@ -299,13 +310,23 @@ class TDDRun:
             missing = self.missing_implementation(state)
         diagnosis_role = None
         if browser_check:
+            reason = check["log"]
+            paths = state["features"][state["index"]]["implementationFiles"]
+            missing_selectors = check.get("missingSelectors")
             if check["exitCode"] is None:
                 decision = Decision.BLOCKED
+            elif missing_selectors and all(path.lower().endswith(".css") for path in paths):
+                decision = Decision.BLOCKED
+                selectors = ", ".join(map(repr, missing_selectors))
+                reason = (
+                    f"Planner browser checks reference missing elements {selectors}, "
+                    "but this feature only changes CSS. Choose existing selectors or plan the files that create them."
+                )
             elif self.passed(state):
                 decision = Decision.ALREADY_PASSING
             else:
                 decision = Decision.EXPECTED_FAILURE if phase == "Red" else Decision.IMPLEMENTATION_DEFECT
-            assessment = Assessment(decision=decision, reason=check["log"])
+            assessment = Assessment(decision=decision, reason=reason)
         elif check.get("command") == IMPORT_SCOPE_CHECK:
             assessment = Assessment(decision=Decision.TEST_INVALID, reason=check["log"])
         elif check.get("testFile") and check["exitCode"] == 0 and check["passed"] == 0:

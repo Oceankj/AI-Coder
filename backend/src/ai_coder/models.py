@@ -223,3 +223,4 @@ class CheckExecution(CamelModel):
     failed: int
     outcome: Literal["passed", "failed"]
     log: str  # tail of stdout + stderr, bounded in size
+    missing_selectors: list[str] = Field(default_factory=list, exclude_if=lambda values: not values)

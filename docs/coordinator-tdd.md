@@ -106,7 +106,7 @@ Planner can add `browserChecks` to a feature for a local stylesheet or an object
 }
 ```
 
-An empty `testFiles` list is valid when the feature has browser checks. The runner uses a fresh, offline headless Chrome context and serves public workspace assets through the same file policy as preview. It compares loaded stylesheet URLs and computed styles, then records the observations. Browser assertion failures go to Coder within the existing repair budget. Browser setup and invalid selector errors block the run without a model diagnosis. Node tests and headless checks run in the same Red and Green steps. Regression rechecks the Node suite and browser checks for the current and completed features.
+An empty `testFiles` list is valid when the feature has browser checks. The runner uses a fresh, offline headless Chrome context and serves public workspace assets through the same file policy as preview. It compares loaded stylesheet URLs and computed styles, then records the observations. Browser style and stylesheet mismatches go to Coder within the existing repair budget. Chrome records selectors that match no elements on the initial page under `missingSelectors`. If the feature can only write CSS, a missing selector pauses it for Planner revision before Coder and preserves the repair budget. Browser setup and invalid selector errors block the run without a model diagnosis. Node tests and headless checks run in the same Red and Green steps. Regression rechecks the Node suite and browser checks for the current and completed features.
 
 The Node regression suite uses the same per-file command as Red and Green. It
 starts a fresh process for each test file, aggregates the outcomes in one
@@ -114,16 +114,11 @@ record, and shares one timeout budget across the suite.
 
 Each run stores role handoffs in `tasks.json`, Node and Chrome checks in `checks.json`, and routing decisions and Coordinator reports in `events.jsonl`. Scoped Node checks include the project-relative `testFile`. The `command` field identifies headless Chrome checks. A regression failure pauses the run with the check ID and failure details. After workspace changes, retry verifies the feature files and the suite again. A blocked run keeps the current feature and spec in `run.json` across backend restarts. An interrupted active run is marked failed on startup. Completed runs expose their project ZIP through the download API.
 
-Planner assigns target and related paths. The workflow sends bounded file contents to Tester and Coder and writes their validated responses using role-scoped permissions. Both roles can use `readFile` for missing context. Each agent invocation has a model-call, tool-call, and consecutive-tool-error limit in `agents/runtime.py`; graph repairs have a separate limit. LangGraph publishes tasks and records submissions through the existing storage service. Both verification phases call the same execution service as the MCP `runChecks` tool.
+For an existing project, Planner gets a single `files` inventory. Each entry has its project-relative path. Up to eight selected files also carry direct incoming references and line-numbered excerpts, prioritized by the request, entry points, and direct references. Excerpts are capped at 1,400 characters per file. The backend indexes static ES module and HTML asset references without a model call. Selector expressions in source can appear in the excerpts. Planner can use read-only `readFile` for missing context. It records existing test and source targets, relevant dependencies in `relatedFiles`, and public exports or selectors in `publicInterface`. Tester gets that contract and existing test contents. Coder gets the selected source and dependency contents and writes only the designated target. Files present before planning can be shared by earlier features using their existing interfaces. Each agent invocation has a model-call, tool-call, and consecutive-tool-error limit in `agents/runtime.py`; graph repairs have a separate limit. LangGraph publishes tasks and records submissions through the existing storage service. Both verification phases call the same execution service as the MCP `runChecks` tool.
 
 Run `backend/e2e/run.sh chat-run` for the Chrome walkthrough, or run `.venv/bin/python -m pytest tests/test_tdd_workflow.py` from `backend/` for the chat API, clarification/resume, repair and ZIP checks. Both tests substitute deterministic Gemini responses and execute the real graph, role-scoped file writes and Node tests.
 
-## Offline Mixer starter
+## Mixer example request
 
-For a focused Mixer run, copy the contents of
-[`backend/e2e/fixtures/mixer/`](../backend/e2e/fixtures/mixer) into a new,
-empty workspace's `project/` directory before starting the workflow. Submit
-the [Mixer brief](../backend/e2e/mixer-request.md) as the development request.
-The seeded HTML links the local stylesheet and scripts. The catalog and its
-test guarantee the four-track Relaxing Pop + Jazz example. Groq or the selected
-provider generates the app behavior and its tests using the regular workflow.
+To try the Mixer example, submit the [Mixer brief](../backend/e2e/mixer-request.md)
+in a new workspace. The workflow uses the standard browser starter.

@@ -44,7 +44,7 @@ class Tester:
         await self.runtime.execute(
             AgentRole.TESTER, self.SYSTEM_PROMPT, task,
             instructions="Tester author. Return the complete content of target.path using node:test and node:assert/strict. "
-            "Test the current feature's criteria and preserve valid existing cases. Use planned public interfaces. "
+            "Test the current feature's criteria and preserve valid existing cases. Use feature.publicInterface when provided. "
             "The workflow checks browserChecks separately. Use Node tests for the remaining behavior. "
             "Do not use laterImplementationFiles, including via dynamic import or require. "
             "Register each case in this test file unconditionally. Trigger the behavior under test and "

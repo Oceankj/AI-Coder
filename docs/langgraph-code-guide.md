@@ -47,8 +47,17 @@ show updates that merge into the existing graph state.
     ]
   },
   "clarification": null,
-  "existingFiles": []
-}</pre><p>A current-feature revision adds <code>feature</code>, <code>previousSpec</code>, <code>previousAssessment</code>, and <code>execution</code>.</p></td>
+  "files": []
+}</pre><p>Existing-project file evidence in <code>files</code></p><pre>[
+  {
+    "path": "styles.css",
+    "referencedBy": ["index.html"],
+    "snippets": [
+      {"startLine": 12, "content": "#output { white-space: pre; }"}
+    ]
+  },
+  {"path": "test/app.test.js"}
+]</pre><p>Every inventoried file has a <code>path</code>. The optional <code>referencedBy</code> lists direct local references found in static ES module imports and re-exports or HTML script and stylesheet links. The optional <code>snippets</code> use one-based line numbers in the source. Up to eight files carry evidence, with up to 1,400 characters of excerpts per file. Planner can use <code>readFile</code> for more context. A current-feature revision adds <code>feature</code>, <code>previousSpec</code>, <code>previousAssessment</code>, and <code>execution</code>.</p></td>
 <td><p>Validated <code>Plan</code></p><pre>{
   "spec": "Export add(a, b) from add.cjs.",
   "browserApp": false,
@@ -359,7 +368,7 @@ Follow `code(state)` → `implement(state)` → `generate_files` →
 from the workspace within an 18,000-character budget. Target content is null
 when the file does not yet exist. Files above the remaining budget are marked
 for fall-back reads. Test authors receive existing test context and the public
-interfaces from the spec. Coder receives the feature's actual test contents and
+interfaces from the feature's `publicInterface` and spec. Coder receives the feature's actual test contents and
 the latest runner evidence. Both roles can request an approved extra package.
 
 `write_output` validates the content and writes the single planned path through

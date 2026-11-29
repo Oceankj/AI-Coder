@@ -13,6 +13,7 @@ import shlex
 from collections.abc import Collection, Sequence
 from datetime import datetime, timezone
 from pathlib import Path
+from tempfile import TemporaryFile
 from time import monotonic
 from typing import BinaryIO
 
@@ -31,23 +32,24 @@ TEST_FILE_ARGS = ["--test-reporter=tap"]
 
 IMPORT_SCOPE_CHECK = "Static test import check"
 SYNTAX_FAILURE = re.compile(r"^\[runChecks\] Syntax error in (test|implementation) file: ([^\n]+)")
-_FIND_UNAVAILABLE_IMPORT = r"""
-const { readFileSync } = require('node:fs');
+_STATIC_IMPORTS_JS = r"""
 const { SourceTextModule } = require('node:vm');
+function staticImports(source) {
+    try {
+        const module = new SourceTextModule(source);
+        return module.moduleRequests?.map(request => request.specifier) ?? module.dependencySpecifiers;
+    } catch (error) {
+        if (error instanceof SyntaxError) return [];
+        throw error;
+    }
+}
+"""
+_FIND_UNAVAILABLE_IMPORT = _STATIC_IMPORTS_JS + r"""
+const { readFileSync } = require('node:fs');
 const { fileURLToPath, pathToFileURL } = require('node:url');
 const [testFile, unavailableFiles] = process.argv.slice(1);
 const unavailable = new Set(JSON.parse(unavailableFiles));
-const source = readFileSync(testFile, 'utf8');
-let parsed;
-try {
-    parsed = new SourceTextModule(source);
-} catch (error) {
-    // The normal runner reports invalid JavaScript and supports CommonJS.
-    if (error instanceof SyntaxError) process.exit(0);
-    throw error;
-}
-const imports = parsed.moduleRequests?.map(request => request.specifier) ?? parsed.dependencySpecifiers;
-for (const specifier of imports) {
+for (const specifier of staticImports(readFileSync(testFile, 'utf8'))) {
     if (!/^(?:\.\.?\/|\/|file:)/.test(specifier)) continue;
     let path;
     try {
@@ -61,6 +63,37 @@ for (const specifier of imports) {
     }
 }
 """
+
+
+async def static_module_references(project: Path, sources: dict[str, str]) -> dict[str, list[str]]:
+    """Parse local ESM imports and re-exports in one process without executing modules."""
+    if not sources:
+        return {}
+    script = _STATIC_IMPORTS_JS + """
+const { readFileSync } = require('node:fs');
+const sources = JSON.parse(readFileSync(0, 'utf8'));
+for (const [path, source] of Object.entries(sources)) {
+    const local = staticImports(source).filter(ref => ref.startsWith('./') || ref.startsWith('../'));
+    if (local.length) console.log(JSON.stringify([path, local]));
+}
+"""
+    with TemporaryFile() as source:
+        source.write(json.dumps(sources).encode())
+        source.seek(0)
+        code, _, output = await _run_command(
+            project, ["--experimental-vm-modules", "--no-warnings", "--eval", script],
+            timeout_seconds=10, stdin=source, output_limit=200_000,
+        )
+    if code != 0:
+        return {}
+    references = {}
+    for line in output.splitlines():
+        try:
+            path, imports = json.loads(line)
+            references[path] = imports
+        except (TypeError, ValueError):
+            continue  # The output bound may have cut the first line.
+    return references
 
 
 async def _unavailable_test_import(project: Path, test_file: str, unavailable: Collection[str]) -> str | None:
@@ -223,6 +256,7 @@ async def _check_javascript(project: Path, path: Path, runner_log: str) -> tuple
 
 async def _run_command(
     project: Path, args: list[str], timeout_seconds: float, *, stdin: BinaryIO | None = None,
+    output_limit: int = MAX_OUTPUT_CHARS,
 ) -> tuple[int | None, bool, str]:
     """Run the fixed Node command in `project`.
 
@@ -248,7 +282,7 @@ async def _run_command(
     except FileNotFoundError:
         return None, False, "Node.js ('node') was not found on PATH. Install Node.js 22.13 or later."
 
-    tail = OutputTail(MAX_OUTPUT_CHARS)
+    tail = OutputTail(output_limit)
     timed_out = False
     try:
         async with asyncio.timeout(timeout_seconds):

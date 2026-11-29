@@ -12,6 +12,7 @@ from fastapi.testclient import TestClient
 from google.genai.models import AsyncModels
 
 from scripted_gemini import structured_gemini, ScriptedGemini, fixture_prompt, planned_feature
+from ai_coder.agents.planning_context import MAX_SAMPLE_CHARS, _snippets
 from ai_coder.agents.tester import Tester as RoleTester
 from ai_coder.main import create_app
 from ai_coder.models import AgentRole, RunContext
@@ -102,12 +103,12 @@ def test_package_tool_only_requests_missing_packages():
 
 
 @pytest.mark.parametrize(
-    ("app_source", "completed_app_feature"),
-    [(None, False), ("export {};", False), ("export function initApp() {}", False),
-     ("export function initApp() {}", True)],
+    ("app_source", "availability"),
+    [(None, "later"), ("export {};", "later"), ("export function initApp() {}", "later"),
+     ("export function initApp() {}", "completed"), ("export function initApp() {}", "existing")],
 )
 def test_static_import_from_later_feature_returns_to_tester(
-    coder_run, monkeypatch, app_source, completed_app_feature,
+    coder_run, monkeypatch, app_source, availability,
 ):
     project = coder_run.storage.project_dir(coder_run.ctx)
     (project / "pattern.js").write_text("export const generatePattern = () => '*';\n")
@@ -130,17 +131,19 @@ def test_static_import_from_later_feature_returns_to_tester(
             planned_feature("Browser UI", tests=["test/app.test.js"], implementation=["app.js"]),
         ],
     }
-    if completed_app_feature:
+    if availability == "completed":
         state["features"].insert(0, planned_feature("Existing app", implementation=["app.js"]))
         state["index"] = 1
+    elif availability == "existing":
+        state["existing_files"] = ["app.js"]
     feature = state["features"][state["index"]]
     files = FileTools(ToolScope(coder_run.storage, coder_run.ctx, AgentRole.TESTER))
     task = coder_run.file_input(state, files, feature, test_file)
-    assert task.get("laterImplementationFiles", []) == ([] if completed_app_feature else ["app.js"])
+    assert task.get("laterImplementationFiles", []) == (["app.js"] if availability == "later" else [])
     diagnose = AsyncMock()
     monkeypatch.setattr(RoleTester, "assess_execution", diagnose)
     result = asyncio.run(coder_run.check(state, "Green"))
-    if completed_app_feature:
+    if availability != "later":
         assert result["execution"]["outcome"] == "passed"
         assert result["execution"]["passed"] == 1
         return
@@ -156,6 +159,97 @@ def test_static_import_from_later_feature_returns_to_tester(
     assert f"{test_file} imports app.js, which is assigned to a later feature" in result["assessment"]["reason"]
     assert coder_run.run_record().repair_count == 1
     diagnose.assert_not_awaited()
+
+
+def test_planner_snippet_keeps_relevant_line_after_a_long_preceding_line():
+    selector = 'const output = document.querySelector("#output");\n'
+    source = '// heading\n' + ('x' * MAX_SAMPLE_CHARS) + '\n' + selector
+
+    snippets = _snippets(source, {"output"})
+
+    assert {"startLine": 3, "content": selector} in snippets
+    assert sum(len(item["content"]) for item in snippets) <= MAX_SAMPLE_CHARS
+
+
+def test_existing_project_handoff_reuses_source_tests_and_public_interface(settings, monkeypatch):
+    provider = ScriptedGemini()
+    source_path, view_path, dependency_path = "src/triangle.mjs", "src/view.mjs", "src/formatter.mjs"
+    test_path = "test/triangle.test.js"
+    public_interface = "triangle(n) returns rows, and render(n) joins them into the same public string."
+    provider.spec = {"spec": public_interface, "features": [{
+        **planned_feature("Extend triangle", ["render(2) returns two rows"], tests=[test_path],
+                          implementation=[source_path, view_path]),
+        "relatedFiles": [dependency_path], "publicInterface": public_interface,
+    }]}
+    original_code = "export const triangle = () => '*';"
+    original_view = "import { triangle } from './triangle.mjs';\nexport const render = n => triangle(n);"
+    updated_code = "export const triangle = n => Array.from({length: n}, (_, i) => '*'.repeat(i + 1));"
+    formatter = "export const format = rows => rows.join('\\n');"
+    original_test = (
+        "import test from 'node:test';\nimport assert from 'node:assert/strict';\n"
+        "import { render } from '../src/view.mjs';\n"
+        "test('keeps original behavior', () => assert.equal(render(1), '*'));\n"
+    )
+    authored_test = original_test + "test('adds a row', () => assert.equal(render(2), '*\\n**'));\n"
+    calls = []
+
+    def generate(**kwargs):
+        prompt = fixture_prompt(**kwargs)
+        response = provider(**kwargs)
+        task = json.loads(kwargs["contents"][0].parts[0].text)
+        if prompt.startswith("Planner."):
+            calls.append("planner")
+            inventory = {item["path"]: item for item in task["files"]}
+            assert inventory[source_path]["referencedBy"] == [view_path]
+            assert inventory[view_path]["referencedBy"] == [test_path]
+            assert inventory[source_path]["snippets"] == [{"startLine": 1, "content": original_code}]
+            assert inventory[view_path]["snippets"] == [{"startLine": 1, "content": original_view}]
+            assert inventory["private/.env.json"] == {"path": "private/.env.json"}
+            assert "readFile" in kwargs["config"].system_instruction
+        elif prompt.startswith("Tester author."):
+            calls.append("tester")
+            assert task["target"] == {"path": test_path, "content": original_test}
+            assert task["feature"]["publicInterface"] == public_interface
+            assert task["relatedFiles"] == []
+            response.candidates[0].content.parts[0].text = json.dumps({"content": authored_test})
+        elif prompt.startswith("Coder."):
+            path = task["target"]["path"]
+            calls.append(path)
+            assert task["tests"] == [{"path": test_path, "content": authored_test}]
+            related = {item["path"]: item["content"] for item in task["relatedFiles"]}
+            assert related[dependency_path] == formatter
+            if path == source_path:
+                assert task["target"]["content"] == original_code
+                content = updated_code
+            else:
+                assert task["target"]["content"] == original_view
+                assert related[source_path] == updated_code
+                content = ("import { triangle } from './triangle.mjs';\n"
+                           "import { format } from './formatter.mjs';\n"
+                           "export const render = n => format(triangle(n));")
+            response.candidates[0].content.parts[0].text = json.dumps({"content": content})
+        return response
+
+    monkeypatch.setattr(AsyncModels, "generate_content", AsyncMock(side_effect=structured_gemini(generate)))
+    app = create_app(replace(settings, gemini_api_key="fixture"))
+    with TestClient(app) as client:
+        storage = app.state.storage
+        ws = storage.create_workspace("Existing triangle")
+        project = storage.workspace_dir(ws.id) / "project"
+        for path, source in (
+            (source_path, original_code), (view_path, original_view),
+            (dependency_path, formatter), (test_path, original_test),
+            ("private/.env.json", '{"token": "fixture-secret"}'),
+        ):
+            file = project / path
+            file.parent.mkdir(parents=True, exist_ok=True)
+            file.write_text(source)
+        run = client.portal.call(app.state.runs.start, ws.id, "Extend triangle using the formatter", [])
+        client.portal.call(app.state.scheduler.wait_idle)
+        result = storage.get_run(ws.id, run.id)
+        assert result.status == "completed", result.error
+        assert calls == ["planner", "tester", source_path, view_path]
+        assert (project / dependency_path).read_text() == formatter
 
 
 def test_coder_receives_tests_through_gateway_and_keeps_repair_records(settings, monkeypatch):

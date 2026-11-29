@@ -117,13 +117,14 @@ def test_typeless_test_syntax_failure_returns_to_tester_without_diagnosis(settin
         assert phase_calls == ["tester", "tester", "coder"]
 
 
-def test_browser_only_checks_use_real_chrome_and_route_style_repairs_directly(settings, monkeypatch):
+@pytest.mark.parametrize("selector", ["form", ".missing"])
+def test_browser_only_checks_use_real_chrome_and_route_style_repairs_directly(settings, monkeypatch, selector):
     provider = ScriptedGemini()
     feature = planned_feature(implementation=["styles.css"])
     feature.update(testFiles=[], browserChecks={
         "stylesheets": ["styles.css"],
         "computedStyles": [
-            {"selector": "form", "property": "display", "allowedValues": ["grid", "flex"]},
+            {"selector": selector, "property": "display", "allowedValues": ["grid", "flex"]},
         ],
     })
     provider.spec["features"] = [feature]
@@ -132,7 +133,11 @@ def test_browser_only_checks_use_real_chrome_and_route_style_repairs_directly(se
     def generate(**kwargs):
         response = provider(**kwargs)
         prompt = fixture_prompt(**kwargs)
-        if prompt.startswith("Tester"):
+        if prompt.startswith("Planner."):
+            task = json.loads(kwargs["contents"][0].parts[0].text)
+            css = next(item for item in task["files"] if item["path"] == "styles.css")
+            assert css["referencedBy"] == ["index.html"]
+        elif prompt.startswith("Tester"):
             author_calls.append("tester")
         elif prompt.startswith("Coder."):
             task = json.loads(kwargs["contents"][0].parts[0].text)
@@ -157,9 +162,15 @@ def test_browser_only_checks_use_real_chrome_and_route_style_repairs_directly(se
         result = storage.get_run(ws.id, run.id)
         if result.error and "Headless Chrome is unavailable" in result.error:
             pytest.skip("Chrome/Chromium is not available in the test environment")
+        checks = storage.list_check_executions(RunContext(ws.id, run.id))
+        if selector == ".missing":
+            assert result.status == "blocked" and "only changes CSS" in result.error
+            assert result.continuation["resume_node"] == "plan" and result.repair_count == 0
+            assert len(checks) == 1 and checks[0].missing_selectors == [selector]
+            assert not author_calls
+            return
         assert result.status == "completed", result.error
         assert result.repair_count == 1
-        checks = storage.list_check_executions(RunContext(ws.id, run.id))
         assert [c.command for c in checks] == [BROWSER_CHECK_COMMAND] * 4
         assert [(c.passed, c.failed) for c in checks] == [(1, 1), (1, 1), (2, 0), (2, 0)]
         assert "Stylesheet styles.css loaded." in checks[0].log
