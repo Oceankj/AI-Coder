@@ -6,6 +6,8 @@ from uuid import uuid4
 from jsonschema import Draft202012Validator
 from langchain_core.utils.json_schema import dereference_refs
 
+MAX_REPLY_TOOL_CALLS = 8
+
 
 def _closed_object(properties, required=None):
     return {
@@ -53,7 +55,10 @@ def tool_reply_schema(tools, response_schema=None, *, requests_field="tool_calls
         for tool in tools
     ]
     if variants:
-        calls = {"type": "array", "items": variants[0] if len(variants) == 1 else {"anyOf": variants}}
+        calls = {
+            "type": "array", "maxItems": MAX_REPLY_TOOL_CALLS,
+            "items": variants[0] if len(variants) == 1 else {"anyOf": variants},
+        }
     else:
         calls = {"type": "array", "items": _closed_object({}), "maxItems": 0}
     content = {"type": "string"}
@@ -104,9 +109,6 @@ def validated_tool_arguments(tool, raw_args):
     if error.validator == "enum":
         raise ValueError(f"{field} must use an allowed value")
     raise ValueError(f"{field} failed the {error.validator} constraint")
-
-
-MAX_REPLY_TOOL_CALLS = 8
 
 
 class InvalidToolReply(Exception):

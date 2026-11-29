@@ -24,6 +24,7 @@ from ai_coder.main import create_app
 from ai_coder.agents.tester import Assessment, Decision, Tester as RoleTester
 from ai_coder.orchestration.tdd import TDDRun
 from ai_coder.models import RunContext
+from ai_coder.workspaces.browser_checks import BROWSER_CHECK_COMMAND
 from ai_coder.workspaces.checks import run_checks
 
 
@@ -40,8 +41,10 @@ def test_green_missing_implementation_returns_to_coder():
 
 def test_truncated_implementation_repairs_code_without_reauthoring_tests(settings, monkeypatch):
     provider = ScriptedGemini()
+    provider.spec["features"] = [planned_feature(implementation=["add.cjs", "styles.css"])]
     test_steps = 0
     diagnoses = 0
+    coder_targets = []
 
     def generate(**kwargs):
         nonlocal test_steps, diagnoses
@@ -52,8 +55,13 @@ def test_truncated_implementation_repairs_code_without_reauthoring_tests(setting
             test_steps += 1
         if prompt.startswith("Tester diagnosis"):
             diagnoses += 1
-        if prompt.startswith("Coder.") and part.text and provider.implementations == 1:
-            part.text = json.dumps({"content": "exports.add = function ("})
+        if prompt.startswith("Coder.") and part.text:
+            target = json.loads(kwargs["contents"][0].parts[0].text)["target"]["path"]
+            coder_targets.append(target)
+            if target == "styles.css":
+                part.text = json.dumps({"content": "body { margin: 0; }"})
+            elif len(coder_targets) == 1:
+                part.text = json.dumps({"content": "exports.add = function ("})
         return response
 
     monkeypatch.setattr(AsyncModels, "generate_content", AsyncMock(side_effect=structured_gemini(generate)))
@@ -68,9 +76,97 @@ def test_truncated_implementation_repairs_code_without_reauthoring_tests(setting
         assert [c.outcome for c in checks] == ["failed", "failed", "passed", "passed"]
         assert [c.test_file for c in checks] == ["add.test.js"] * 3 + [None]
         assert "Syntax error in implementation file: add.cjs" in checks[1].log
-        assert provider.implementations == 2
+        assert coder_targets == ["add.cjs", "styles.css", "add.cjs"]
         assert test_steps == 1
         assert diagnoses == 0
+
+
+def test_typeless_test_syntax_failure_returns_to_tester_without_diagnosis(settings, monkeypatch):
+    provider = ScriptedGemini()
+    phase_calls = []
+
+    def generate(**kwargs):
+        response = provider(**kwargs)
+        prompt = fixture_prompt(**kwargs)
+        part = response.candidates[0].content.parts[0]
+        if prompt.startswith("Tester author."):
+            if not phase_calls:
+                part.text = json.dumps({"content": (
+                    "import test from 'node:test';\n"
+                    "for (const value of ['0', 0, '-2', -2) {}\n"
+                )})
+            phase_calls.append("tester")
+        if prompt.startswith("Tester diagnosis"):
+            phase_calls.append("diagnosis")
+        if prompt.startswith("Coder."):
+            phase_calls.append("coder")
+            part.text = json.dumps({"content": "exports.add = (a, b) => a + b;"})
+        return response
+
+    monkeypatch.setattr(AsyncModels, "generate_content", AsyncMock(side_effect=structured_gemini(generate)))
+    app = create_app(replace(settings, gemini_api_key="fixture"))
+    with TestClient(app) as client:
+        ws = client.post("/api/workspaces", json={"name": "Typeless test syntax repair"}).json()["id"]
+        run = client.portal.call(app.state.runs.start, ws, "Build an adder", [])
+        client.portal.call(app.state.scheduler.wait_idle)
+        result = app.state.storage.get_run(ws, run.id)
+        assert result.status == "completed", result.error
+        assert result.repair_count == 1
+        checks = app.state.storage.list_check_executions(RunContext(ws, run.id))
+        assert "Syntax error in test file: add.test.js" in checks[0].log
+        assert phase_calls == ["tester", "tester", "coder"]
+
+
+def test_browser_only_checks_use_real_chrome_and_route_style_repairs_directly(settings, monkeypatch):
+    provider = ScriptedGemini()
+    feature = planned_feature(implementation=["styles.css"])
+    feature.update(testFiles=[], browserChecks={
+        "stylesheets": ["styles.css"],
+        "computedStyles": [
+            {"selector": "form", "property": "display", "allowedValues": ["grid", "flex"]},
+        ],
+    })
+    provider.spec["features"] = [feature]
+    author_calls = []
+
+    def generate(**kwargs):
+        response = provider(**kwargs)
+        prompt = fixture_prompt(**kwargs)
+        if prompt.startswith("Tester"):
+            author_calls.append("tester")
+        elif prompt.startswith("Coder."):
+            task = json.loads(kwargs["contents"][0].parts[0].text)
+            assert task["target"]["path"] == "styles.css"
+            assert task["tests"] == []
+            assert task["feature"]["browserChecks"] == feature["browserChecks"]
+            author_calls.append("coder")
+            layout = "block" if author_calls == ["coder"] else "flex"
+            response.candidates[0].content.parts[0].text = json.dumps({"content": f"form {{ display: {layout}; }}"})
+        return response
+
+    monkeypatch.setattr(AsyncModels, "generate_content", AsyncMock(side_effect=structured_gemini(generate)))
+    app = create_app(replace(settings, gemini_api_key="fixture"))
+    with TestClient(app) as client:
+        storage = app.state.storage
+        ws = storage.create_workspace("Browser-only CSS")
+        project = storage.workspace_dir(ws.id) / "project"
+        (project / "index.html").write_text('<link rel="stylesheet" href="./styles.css"><form></form>')
+        (project / "styles.css").write_text("/* starter */")
+        run = client.portal.call(app.state.runs.start, ws.id, "Style the form", [])
+        client.portal.call(app.state.scheduler.wait_idle)
+        result = storage.get_run(ws.id, run.id)
+        if result.error and "Headless Chrome is unavailable" in result.error:
+            pytest.skip("Chrome/Chromium is not available in the test environment")
+        assert result.status == "completed", result.error
+        assert result.repair_count == 1
+        checks = storage.list_check_executions(RunContext(ws.id, run.id))
+        assert [c.command for c in checks] == [BROWSER_CHECK_COMMAND] * 4
+        assert [(c.passed, c.failed) for c in checks] == [(1, 1), (1, 1), (2, 0), (2, 0)]
+        assert "Stylesheet styles.css loaded." in checks[0].log
+        assert "observed 'block'" in checks[1].log
+        assert "observed 'flex'" in checks[-1].log
+        assert author_calls == ["coder", "coder"]
+        assert not (project / "package.json").exists()
 
 
 def test_red_node_esm_missing_implementation_routes_to_coder(settings, monkeypatch, tmp_path):
@@ -127,11 +223,10 @@ def test_tester_uses_fixed_node_runner_under_one_role_prompt():
     asyncio.run(tester.assess_execution({"execution": {}}, "Red"))
     assert systems == [RoleTester.SYSTEM_PROMPT] * 3
     assert "Tester diagnosis (Red)" in prompts[2]
-    assert "Use node:test" in prompts[0]
+    assert "node:test and node:assert/strict" in prompts[0]
     assert prompts[0] == prompts[1]
-    assert "Use node:test" in prompts[1]
     assert "Register each case in this test file unconditionally" in prompts[1]
-    assert "Never conditionally skip a click or event" in prompts[1]
+    assert "fail if its handler is missing" in prompts[1]
 
 
 @pytest.mark.parametrize(("missing_path", "expected_route"), [
@@ -401,10 +496,16 @@ def test_repair_limit_and_feature_routing(
             assert provider.implementations == 2
 
 
-@pytest.mark.parametrize("titles,status", [([], "blocked"), (["   "], "blocked"), (["A", "B"], "failed")])
-def test_invalid_plan_stops_before_implementation(settings, monkeypatch, titles, status):
+@pytest.mark.parametrize(("titles", "test_path", "expected_error"), [
+    ([], "add.test.js", "Plan.features"),
+    (["   "], "add.test.js", "Plan.features"),
+    (["A", "B"], "add.test.js", "at most 1 features"),
+    (["Addition"], "add.test.cjs", "testFiles must end in .test.js"),
+    (["Addition"], "add.TEST.JS", "testFiles must end in .test.js"),
+])
+def test_invalid_plan_stops_before_implementation(settings, monkeypatch, titles, test_path, expected_error):
     provider = ScriptedGemini()
-    provider.spec["features"] = [planned_feature(title, ["Returns 3"]) for title in titles]
+    provider.spec["features"] = [planned_feature(title, ["Returns 3"], tests=[test_path]) for title in titles]
     monkeypatch.setattr(AsyncModels, "generate_content", AsyncMock(side_effect=structured_gemini(provider)))
     app = create_app(replace(settings, gemini_api_key="fixture", max_features=1))
     with TestClient(app) as client:
@@ -413,7 +514,7 @@ def test_invalid_plan_stops_before_implementation(settings, monkeypatch, titles,
         run = client.portal.call(app.state.runs.start, ws, "Build an adder", []).id
         client.portal.call(app.state.scheduler.wait_idle)
         result = client.get(f"{base}/{run}").json()
-        assert result["status"] == status and result["error"]
+        assert result["status"] == "blocked" and expected_error in result["error"]
         assert result["activeRole"] is None and result["checks"]["tests"] == "not_run"
         assert provider.implementations == 0
         tasks = app.state.storage.list_tasks(RunContext(ws, run))

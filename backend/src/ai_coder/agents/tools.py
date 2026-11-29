@@ -5,19 +5,16 @@
 from langchain_core.tools import StructuredTool, tool
 from pydantic import BaseModel, ConfigDict, Field
 
-from ai_coder.mcp.tools.files import FileTools
+from ai_coder.mcp.tools.files import MAX_FILE_BYTES, FileTools
 from ai_coder.mcp.tools.scope import ToolScope
 from ai_coder.workspaces.environment import PACKAGE_NAME, PackageRequested
 
 
 class FileContent(BaseModel):
     model_config = ConfigDict(extra="forbid")
-    content: str = Field(min_length=1)
-
-
-class FileBatch(BaseModel):
-    model_config = ConfigDict(extra="forbid")
-    files: list[FileContent]
+    content: str = Field(
+        min_length=1, description=f"Complete nonblank text of the single target file, at most {MAX_FILE_BYTES} UTF-8 bytes.",
+    )
 
 
 class FileSnapshot(BaseModel):
@@ -26,12 +23,14 @@ class FileSnapshot(BaseModel):
     omitted: str | None = None
 
 
-def package_request_tool(test_packages):
+def package_request_tool(test_packages, approved_packages):
     @tool("requestPackage")
     async def request_package(name: str) -> str:
-        """Pause for user approval of one essential extra npm package by registry name."""
+        """Request one essential missing npm package by registry name, without a version or subpath."""
         if not PACKAGE_NAME.fullmatch(name):
             return "Supply one npm registry package name, without a version or subpath."
+        if name in approved_packages:
+            return f"{name}@{approved_packages[name]} is already approved."
         if name in test_packages:
             return f"{name}@{test_packages[name]} is already available for Node tests."
         raise PackageRequested(name)

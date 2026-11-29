@@ -104,8 +104,8 @@ unchanged. General chat history is still owned by the browser.
 
 Groq tool calls use a lower temperature and retry once when Groq reports an invalid generated tool call. A short provider-supplied rate-limit delay is retried up to twice. Tester and Coder may write multiple files within their per-step budgets. A Green failure caused by missing implementation files returns to the Coder within the repair budget.
 
-Generated projects use native HTML, CSS and JavaScript. Red and Green always run
-`*.test.js` with Node's built-in `node:test` runner and read-only filesystem
+Generated projects use native HTML, CSS and JavaScript. Red and Green run planned
+`*.test.js` files with Node's built-in `node:test` runner and read-only filesystem
 permissions within the workspace. Package scripts do not select the runner.
 Convert existing Jest tests to `node:test` before relying on the new workflow.
 
@@ -113,8 +113,14 @@ When Planner identifies a browser app without an existing root `index.html`,
 the workflow creates the missing `index.html`, `styles.css`, and `app.js`
 before test authoring. The default page loads `app.js` as an ES module.
 
-The workflow provisions a pinned `jsdom` development dependency before tests
-for plans with an HTML target or workspaces with an existing root `index.html`.
+Browser features can declare `browserChecks` for stylesheet loading and
+computed CSS. The backend runs these checks in headless Chrome and records
+them in `checks.json`. Install the backend dependencies again after upgrading.
+If Chrome is unavailable, run `.venv/bin/python -m playwright install chromium`
+from `backend/` to install the supported Chromium fallback.
+
+The workflow provisions a pinned `jsdom` development dependency for browser
+projects that also plan Node tests.
 Browser code uses native APIs. If Tester or Coder requests a necessary
 extra package, or Node reports a missing extra npm import, the run pauses. Reply
 in workspace chat with `approve <package>@<version>` (for example,

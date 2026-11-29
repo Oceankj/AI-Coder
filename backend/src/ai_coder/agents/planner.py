@@ -3,65 +3,80 @@
 """Planner output and acceptance criteria for a development request."""
 
 from functools import partial
+from typing import Annotated
 
 from pydantic import BaseModel, ConfigDict, Field
 
 from ai_coder.agents.runtime import AgentExecutionError
 from ai_coder.models import AgentRole
-from ai_coder.workspaces.permissions import can_write
-from ai_coder.workspaces.service import validate_relative_path
+from ai_coder.workspaces.browser_checks import BrowserChecks
+from ai_coder.workspaces.permissions import TEST_FILE_SUFFIX, can_write
+from ai_coder.workspaces.service import InvalidPathError, validate_relative_path
 
 
 class Feature(BaseModel):
-    model_config = ConfigDict(str_strip_whitespace=True)
+    model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
 
     title: str = Field(min_length=1)
-    criteria: list[str] = Field(min_length=1)
-    testFiles: list[str] = Field(min_length=1)
-    implementationFiles: list[str] = Field(min_length=1)
-    relatedFiles: list[str] = Field(default_factory=list)
-    implementTogether: bool = False
+    criteria: list[Annotated[str, Field(min_length=1)]] = Field(min_length=1)
+    testFiles: list[str] = Field(description=f"Unique Node test paths ending in {TEST_FILE_SUFFIX}. Empty for browser-only features.")
+    implementationFiles: list[str] = Field(
+        min_length=1, description="Unique project-relative application paths. Exclude tests and managed dependency files.",
+    )
+    relatedFiles: list[str] = Field(default_factory=list, description="Project-relative context paths.")
+    browserChecks: BrowserChecks | None = None
 
 
 class Plan(BaseModel):
+    model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
+
     spec: str = Field(min_length=1)
     features: list[Feature] = Field(min_length=1)
     browserApp: bool = Field(default=False, description="True when the user needs a browser page.")
 
     @property
     def is_browser_app(self):
-        return self.browserApp or any(
+        return self.browserApp or any(feature.browserChecks for feature in self.features) or any(
             path.lower().endswith(".html") for feature in self.features for path in feature.implementationFiles
         )
 
 
 def _validate_plan(plan: Plan, *, limit: int, pending_count: int | None, existing_files: list[str]) -> None:
     if len(plan.features) > limit:
-        raise ValueError("Planner exceeded the feature limit.")
+        raise AgentExecutionError(f"Planner must return at most {limit} features.")
     if pending_count is not None and len(plan.features) != pending_count:
-        raise ValueError("Planner must assign targets for every pending feature.")
+        raise AgentExecutionError(f"Planner must return exactly {pending_count} pending features in order.")
     for feature in plan.features:
-        for role, paths in (
-            (AgentRole.TESTER, feature.testFiles),
-            (AgentRole.CODER, feature.implementationFiles),
-        ):
-            if len(set(paths)) != len(paths) or any(
-                not can_write(role, validate_relative_path(path)) for path in paths
-            ):
-                raise ValueError(f"Planner returned invalid or duplicate {role.value} target paths.")
+        if not (feature.testFiles or feature.browserChecks):
+            raise AgentExecutionError("Planner must assign Node test files or browser checks to each feature.")
+        if len(set(feature.testFiles)) != len(feature.testFiles):
+            raise AgentExecutionError("Planner testFiles must be unique per feature.")
+        if len(set(feature.implementationFiles)) != len(feature.implementationFiles):
+            raise AgentExecutionError("Planner implementationFiles must be unique per feature.")
+        for path in feature.testFiles:
+            if not _plan_path(path, "testFiles").endswith(TEST_FILE_SUFFIX):
+                raise AgentExecutionError(f"Planner testFiles must end in {TEST_FILE_SUFFIX}.")
+        for path in feature.implementationFiles:
+            if not can_write(AgentRole.CODER, _plan_path(path, "implementationFiles")):
+                raise AgentExecutionError("Planner implementationFiles must exclude tests and managed dependency paths.")
         for path in feature.relatedFiles:
-            validate_relative_path(path)
+            _plan_path(path, "relatedFiles")
     if plan.is_browser_app and "index.html" not in existing_files:
         planned = {path for feature in plan.features for path in feature.implementationFiles}
         if "app.js" not in {*existing_files, *planned} and "index.html" not in planned:
             raise AgentExecutionError("Plan app.js or index.html to connect the browser feature to the starter page.")
 
 
+def _plan_path(path: str, field: str) -> str:
+    try:
+        return validate_relative_path(path)
+    except InvalidPathError as error:
+        raise AgentExecutionError(f"Planner {field}: {error}") from None
+
+
 class Planner:
     SYSTEM_PROMPT = (
-        "You are the Planner. Define observable behavior, public interfaces and testable acceptance "
-        "criteria for native HTML/CSS/JavaScript and node:test. Plan within that stack. Tester and Coder use your plan as the shared contract. Follow the task instructions "
-        "and return the requested output format."
+        "You are the Planner. Define public interfaces and testable behavior for native HTML, CSS, JavaScript and node:test."
     )
 
     def __init__(self, runtime):
@@ -74,25 +89,23 @@ class Planner:
         )
         response = await self.runtime.execute(
             AgentRole.PLANNER, self.SYSTEM_PROMPT, payload,
-            instructions="Planner. Specify observable JS behavior, module paths and public interfaces. "
-            f"Plan at most {limit} ordered features with testable acceptance criteria."
-            " List exact relative testFiles (*.test.js) and implementationFiles for each feature."
-            " List relatedFiles only when their contents are needed. Default to one test file per feature."
-            " Set implementTogether only when multiple implementation targets need coordinated edits."
-            " Use .cjs or .mjs for explicit module formats without editing package.json."
-            " Include every requested behavior, including empty-input and persistence requirements."
-            " Set browserApp for an app with a browser UI. If there is no root index.html, the workflow creates "
-            "index.html, styles.css and app.js. The starter index.html loads app.js as an ES module and provides "
-            "#app as the mount element. Plan app.js for browser behavior and include index.html or styles.css "
-            "when you need to change their starter contents. Plan the entry page explicitly for static sites."
-            " For browser apps specify concrete DOM selectors, the storage key, and a consistent module format"
-            " in the spec so Tester and Coder share one public contract. Browser tests can use the workflow's"
-            " built-in jsdom test dependency. Specify a callable UI initializer for DOM tests."
-            " Group related behavior into cohesive product features; writing tests is part of each feature,"
-            " not a separate feature."
-            " Preserve and extend existing files when present; do not plan a replacement project."
-            " If pendingFeatures is present, assign paths to those existing features in order."
-            " Otherwise, on clarification revise only the current feature.",
+            instructions="Planner. Cover the request in "
+            + (f"exactly {pending_count} ordered features. " if pending_count is not None else f"at most {limit} ordered features. ")
+            + "Use project-relative paths such as test/app.test.js, without a ./ prefix. "
+            f"Every testFiles path must end in {TEST_FILE_SUFFIX}. List unique testFiles and implementationFiles per feature. "
+            "List relatedFiles only when needed. Exclude tests and managed npm files from implementationFiles. "
+            "Default to one test file per feature. Each feature must be testable using its own targets and "
+            "existing or earlier dependencies. Keep UI and behavior together if the same test needs both. "
+            "Preserve existing files. Use .cjs or .mjs only for implementation modules when an explicit format is needed. "
+            "For browser UI set browserApp and specify DOM selectors, a callable initializer and storage keys when needed. "
+            "Use browserChecks for stylesheet loading and objective computed CSS requirements on index.html. "
+            "Omit it for other criteria. "
+            "Allow equivalent computed values unless the user requires a specific style. Use an empty testFiles list "
+            "for browser-only features, and give Coder the files needed to pass each browser check. "
+            "The starter supplies index.html with #app and an ES module app.js, plus styles.css. "
+            "If neither index.html nor app.js already exists, plan at least one of those files for a browser project. "
+            "Plan app.js for behavior and plan HTML or CSS when their contents must change. "
+            "If pendingFeatures is present, assign paths in order. Otherwise, on clarification revise only the current feature.",
             stage="Planner",
             schema=Plan, validate_output=validate_output, task_record=task_record,
         )

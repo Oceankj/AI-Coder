@@ -64,8 +64,7 @@ show updates that merge into the existing graph state.
       "implementationFiles": [
         "add.cjs"
       ],
-      "relatedFiles": [],
-      "implementTogether": false
+      "relatedFiles": []
     }
   ]
 }</pre><p>The workflow sets <code>index</code> to <code>0</code> and initializes <code>execution</code> and <code>assessment</code> to empty objects.</p></td>
@@ -85,15 +84,14 @@ show updates that merge into the existing graph state.
     "implementationFiles": [
       "add.cjs"
     ],
-    "relatedFiles": [],
-    "implementTogether": false
+    "relatedFiles": []
   },
   "target": {
     "path": "add.test.js",
     "content": null
   },
   "relatedFiles": []
-}</pre><p>The task includes <code>approvedPackages</code>, <code>execution</code>, <code>assessment</code>, and <code>clarification</code> when present.</p></td>
+}</pre><p>The task includes <code>approvedPackages</code>, <code>execution</code>, <code>assessment</code>, and <code>clarification</code> when present. Test authors and diagnoses also receive <code>laterImplementationFiles</code> when subsequent features own files beyond the current scope.</p></td>
 <td><p>Tester returns the full file content.</p><pre>{
   "content": "const test = require('node:test');\nconst assert = require('node:assert/strict');\ntest('adds two integers', () =&gt; assert.equal(require('./add.cjs').add(1, 2), 3));\n"
 }</pre><p>The workflow writes the planned test file. After all test files are ready, it sets <code>phase</code> to <code>Red</code>.</p></td>
@@ -113,8 +111,7 @@ show updates that merge into the existing graph state.
     "implementationFiles": [
       "add.cjs"
     ],
-    "relatedFiles": [],
-    "implementTogether": false
+    "relatedFiles": []
   },
   "execution": {
     "id": 1,
@@ -172,8 +169,7 @@ show updates that merge into the existing graph state.
     "implementationFiles": [
       "add.cjs"
     ],
-    "relatedFiles": [],
-    "implementTogether": false
+    "relatedFiles": []
   },
   "tests": [
     {
@@ -207,16 +203,7 @@ show updates that merge into the existing graph state.
 }</pre></td>
 <td><p>Coder returns the full file content.</p><pre>{
   "content": "exports.add = (a, b) =&gt; a + b;\n"
-}</pre><p>When Planner sets <code>implementTogether</code>, Coder receives <code>targets</code> instead of <code>target</code> and returns <code>files</code> in the same order.</p><pre>{
-  "files": [
-    {
-      "content": "&lt;button id='add'&gt;Add&lt;/button&gt;"
-    },
-    {
-      "content": "// Bind the add button.\n"
-    }
-  ]
-}</pre><p>The workflow validates the response and writes the planned paths. It sets <code>phase</code> to <code>Green</code> once all implementation targets are written.</p></td>
+}</pre><p>Each call returns content for a single <code>target.path</code>. After writing that file, the workflow sends the next target and refreshes its related file snapshots. It sets <code>phase</code> to <code>Green</code> after all planned implementation files are written.</p></td>
 </tr>
 <tr>
 <th scope="row">5. Green verification</th>
@@ -257,7 +244,7 @@ above. Model task instructions and output format are added by the runtime.
 `TaskRecord` provides separate metadata for persisted task handoffs.
 
 `run_step` saves `continuation.resume_node` and the input before the external
-operation. `resume_at` maps the saved substep to its owning graph node. The saved `file_index` identifies the pending authoring group. Older checkpoints without file targets acquire paths for pending features. Existing
+operation. `resume_at` maps the saved substep to its owning graph node. The saved `file_index` identifies the pending file. Older checkpoints without file targets acquire paths for pending features. Existing
 Red, Green and diagnosis checkpoints remain readable. Pending diagnoses or repairs with legacy suite-only evidence repeat the scoped check. Retrying a blocked regression rechecks each planned test file in the saved Red or Green phase before the suite. Legacy environment
 checkpoints map to test authorship or the affected check. A legacy final-review
 checkpoint after all features passed proceeds to packaging. The selected provider and project files stay attached
@@ -270,7 +257,7 @@ shared storage to `AgentRuntime` for scoped task assignments and results.
 The workflow constructs lightweight role objects only when needed.
 `write_tests` passes `Tester(self.runtime).write_cases` to `generate_files`.
 `generate_files` builds the task for each planned file and supplies
-`write_outputs` as the callback that applies the validated response.
+`write_output` as the callback that applies the validated response.
 
 Each role owns one stable `SYSTEM_PROMPT`. Its task methods supply instructions,
 output schemas and allowed tools for the current invocation. Runtime passes
@@ -375,9 +362,9 @@ for fall-back reads. Test authors receive existing test context and the public
 interfaces from the spec. Coder receives the feature's actual test contents and
 the latest runner evidence. Both roles can request an approved extra package.
 
-`write_outputs` checks the returned content and uses the same file authorization
-as MCP before writing the planned paths. It keeps the existing refresh event for
-the project viewer and lists written paths in the task record. Task metadata
+`write_output` validates the content and writes the single planned path through
+MCP file authorization. The workflow emits the refresh event and records the
+written path on that task. Task metadata
 remains separate from the model payload.
 
 ## Readability boundaries

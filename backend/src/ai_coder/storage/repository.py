@@ -87,9 +87,13 @@ Requires Node.js 22.13 or later. If `package-lock.json` is present, first run:
 
     npm ci --ignore-scripts
 
-Then, in this folder:
+Then, from Bash in this folder:
 
-    node --test --test-isolation=none "**/*.test.js"
+    set -o pipefail
+    find . -name node_modules -prune -o -type f -name '*.test.js' -print0 |
+      while IFS= read -r -d '' file; do
+        node --test-reporter=tap "$file" </dev/null || exit $?
+      done
 """
 
 
@@ -193,13 +197,13 @@ class FileStorage:
         self.append_event(context, "queued", "Run queued.")
         return record
 
-    def record_checks(self, context, check, *, feature_number, phase):
+    def record_checks(self, context, check, *, feature_number, phase, scope=None):
         """Save the check summary and phase event; the runner saves the execution."""
         self.append_event(
             context, "checks",
             f"Feature {feature_number} {phase}: execution {check.id}, "
             f"{check.passed} passed, {check.failed} failed ({check.outcome})"
-            f" [{check.test_file or 'project suite'}].",
+            f" [{scope or check.test_file or 'project suite'}].",
         )
         self.update_run(context, checks={"build": "not_run", "tests": check.outcome})
 

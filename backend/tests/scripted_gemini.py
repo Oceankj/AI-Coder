@@ -40,11 +40,11 @@ def structured_gemini(provider):
     return generate
 
 
-def planned_feature(title="Addition", criteria=None, *, tests=None, implementation=None, together=False):
+def planned_feature(title="Addition", criteria=None, *, tests=None, implementation=None):
     return {
         "title": title, "criteria": criteria or ["add(1,2) returns 3"],
         "testFiles": tests or ["add.test.js"], "implementationFiles": implementation or ["add.cjs"],
-        "relatedFiles": [], "implementTogether": together,
+        "relatedFiles": [],
     }
 
 

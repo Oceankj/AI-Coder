@@ -180,6 +180,7 @@ def test_codex_translates_role_tool_calls_and_usage(monkeypatch):
     schema, _ = turns[0]
     validator = Draft202012Validator(schema)
     assert validator.is_valid(reply)
+    assert not validator.is_valid(tool_reply(*([write] * 9)))
     assert not validator.is_valid(tool_reply({"name": "readFile", "arguments": {"path": "playlist.js"}}))
     assert not validator.is_valid(tool_reply({"name": "writeFile", "arguments": {"path": "playlist.js"}}))
 
@@ -308,7 +309,7 @@ def test_codex_native_role_output_and_tool_use_share_the_gateway(settings, monke
     tool_turn = {"content": None, "tool_calls": [{"name": "readFile", "arguments": {"path": "old.test.js"}}]}
     final_turn = {"tool_calls": [], "content": {"spec": "Addition", "browserApp": False, "features": [{
         "title": "Add", "criteria": ["Adds integers"], "testFiles": ["add.test.js"],
-        "implementationFiles": ["add.cjs"], "relatedFiles": None, "implementTogether": None,
+        "implementationFiles": ["add.cjs"], "relatedFiles": None, "browserChecks": None,
     }]}}
     turns = script_process(adapter, monkeypatch, event_stream(tool_turn), event_stream(final_turn))
 
@@ -323,7 +324,6 @@ def test_codex_native_role_output_and_tool_use_share_the_gateway(settings, monke
 
     assert isinstance(result.output, Plan)
     assert result.output.features[0].relatedFiles == []
-    assert result.output.features[0].implementTogether is False
     assert len(turns) == 2
     for (schema, _), reply in zip(turns, [tool_turn, final_turn], strict=True):
         validator = Draft202012Validator(schema)
@@ -354,9 +354,9 @@ def test_codex_rejected_file_batch_response_is_saved_for_the_run(settings, monke
     script_process(gateway._adapters[Provider.CODEX], monkeypatch, event_stream(reply))
 
     state = {"index": 0, "spec": "Build two files", "features": [
-        planned_feature(implementation=["app.js", "styles.css"], together=True),
+        planned_feature(implementation=["app.js", "styles.css"]),
     ]}
-    with pytest.raises(AgentExecutionError, match="File response count"):
+    with pytest.raises(AgentExecutionError, match="FileContent"):
         asyncio.run(runner.implement(state))
 
     saved = json.loads(settings.llm_response_path.read_text())

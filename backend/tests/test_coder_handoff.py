@@ -16,13 +16,13 @@ from ai_coder.agents.tester import Tester as RoleTester
 from ai_coder.main import create_app
 from ai_coder.models import AgentRole, RunContext
 from ai_coder.agents.runtime import AgentExecutionError
-from ai_coder.agents.tools import FileBatch, FileContent
+from ai_coder.agents.tools import FileContent, package_request_tool
 from ai_coder.mcp.tools.files import FileTools
 from ai_coder.mcp.tools.scope import ToolScope
 from ai_coder.orchestration.tdd import MAX_FILE_CONTEXT_CHARS, TDDRun, WorkflowBlock
 from ai_coder.storage.repository import FileStorage
 from ai_coder.workspaces.checks import IMPORT_SCOPE_CHECK
-from ai_coder.workspaces.environment import BROWSER_TEST_PACKAGES
+from ai_coder.workspaces.environment import BROWSER_TEST_PACKAGES, PackageRequested
 
 
 @pytest.fixture
@@ -75,7 +75,7 @@ def test_test_content_budget_keeps_whole_files_and_marks_omissions(coder_run):
 def handoff(run, state):
     files = FileTools(ToolScope(run.storage, run.ctx, AgentRole.CODER))
     feature = state["features"][state["index"]]
-    return run.file_input(state, files, feature, feature["implementationFiles"])
+    return run.file_input(state, files, feature, feature["implementationFiles"][0])
 
 
 def test_test_read_failure_blocks_instead_of_hiding_evidence(coder_run):
@@ -86,12 +86,19 @@ def test_test_read_failure_blocks_instead_of_hiding_evidence(coder_run):
         handoff(coder_run, state)
 
 
-def test_invalid_batch_does_not_write_any_target(coder_run):
+def test_invalid_file_content_does_not_write_the_target(coder_run):
     files = FileTools(ToolScope(coder_run.storage, coder_run.ctx, AgentRole.CODER))
-    output = FileBatch(files=[FileContent(content="valid"), FileContent(content=" ")])
     with pytest.raises(AgentExecutionError, match="output is empty"):
-        coder_run.write_outputs(files, ["add.cjs", "index.html"], output, [])
+        coder_run.write_output(files, "add.cjs", FileContent(content=" "), [])
     assert not (files.scope.project_dir / "add.cjs").exists()
+
+
+def test_package_tool_only_requests_missing_packages():
+    request = package_request_tool({"jsdom": "27.0.0"}, {"fflate": "0.8.3"})
+    assert asyncio.run(request.ainvoke({"name": "jsdom"})) == "jsdom@27.0.0 is already available for Node tests."
+    assert asyncio.run(request.ainvoke({"name": "fflate"})) == "fflate@0.8.3 is already approved."
+    with pytest.raises(PackageRequested, match="marked"):
+        asyncio.run(request.ainvoke({"name": "marked"}))
 
 
 @pytest.mark.parametrize(
@@ -126,6 +133,10 @@ def test_static_import_from_later_feature_returns_to_tester(
     if completed_app_feature:
         state["features"].insert(0, planned_feature("Existing app", implementation=["app.js"]))
         state["index"] = 1
+    feature = state["features"][state["index"]]
+    files = FileTools(ToolScope(coder_run.storage, coder_run.ctx, AgentRole.TESTER))
+    task = coder_run.file_input(state, files, feature, test_file)
+    assert task.get("laterImplementationFiles", []) == ([] if completed_app_feature else ["app.js"])
     diagnose = AsyncMock()
     monkeypatch.setattr(RoleTester, "assess_execution", diagnose)
     result = asyncio.run(coder_run.check(state, "Green"))
@@ -209,10 +220,10 @@ def test_coder_receives_tests_through_gateway_and_keeps_repair_records(settings,
         assert inputs[-1]["execution"]["outcome"] == "failed"
 
 
-def test_coordinated_targets_share_one_model_call(settings, monkeypatch, browser_test_install):
+def test_multiple_implementation_files_get_one_call_each(settings, monkeypatch, browser_test_install):
     provider = ScriptedGemini()
     provider.spec["features"] = [
-        planned_feature(implementation=["add.cjs", "index.html"], together=True)
+        planned_feature(implementation=["add.cjs", "index.html"])
     ]
     payloads = []
 
@@ -226,15 +237,18 @@ def test_coordinated_targets_share_one_model_call(settings, monkeypatch, browser
         if prompt.startswith("Coder."):
             task = json.loads(kwargs["contents"][0].parts[0].text)
             payloads.append(task)
-            assert [target["path"] for target in task["targets"]] == ["add.cjs", "index.html"]
-            assert task["targets"][0]["content"] is None
-            assert 'src="./app.js"' in task["targets"][1]["content"]
+            assert "targets" not in task
             assert "assert.equal" in task["tests"][0]["content"]
             reply = provider(**kwargs)
-            reply.candidates[0].content.parts[0].text = json.dumps({"files": [
-                {"content": "exports.add = (a, b) => a + b;"},
-                {"content": "<title>Addition</title>"},
-            ]})
+            if task["target"]["path"] == "add.cjs":
+                assert task["target"]["content"] is None
+                content = "exports.add = (a, b) => a + b;"
+            else:
+                assert 'src="./app.js"' in task["target"]["content"]
+                related = {file["path"]: file["content"] for file in task["relatedFiles"]}
+                assert related["add.cjs"] == "exports.add = (a, b) => a + b;"
+                content = "<title>Addition</title>"
+            reply.candidates[0].content.parts[0].text = json.dumps({"content": content})
             return reply
         return provider(**kwargs)
 
@@ -253,10 +267,10 @@ def test_coordinated_targets_share_one_model_call(settings, monkeypatch, browser
             timeout_seconds=settings.setup_timeout_seconds,
         )
         assert storage.approved_packages(context) == {}
-        assert len(payloads) == 1
+        assert [task["target"]["path"] for task in payloads] == ["add.cjs", "index.html"]
         assert (storage.project_dir(context) / "index.html").read_text() == "<title>Addition</title>"
         tasks = [task for task in storage.list_tasks(context) if task.role == AgentRole.CODER]
-        assert tasks[0].result.artifact_paths == ["add.cjs", "index.html"]
+        assert [task.result.artifact_paths for task in tasks] == [["add.cjs"], ["index.html"]]
 
 
 @pytest.mark.parametrize("scenario", ["new_browser", "existing_browser", "missing_entry", "module"])

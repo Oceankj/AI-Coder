@@ -30,6 +30,34 @@ PUBLIC_TYPES = {
     ".wasm": "application/wasm", ".txt": "text/plain", ".webmanifest": "application/manifest+json",
     **AUDIO_TYPES,
 }
+PROJECT_CONTENT_POLICY = (
+    "default-src 'self'; script-src 'self' 'unsafe-inline'; "
+    "style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; "
+    "media-src 'self' blob:; font-src 'self' data:; connect-src 'self'; "
+    "frame-src 'none'; object-src 'none'; base-uri 'self'; form-action 'self'; "
+)
+
+
+def public_project_asset(project: Path, name: str) -> tuple[Path, str]:
+    """Resolve a project asset permitted for browser previews and checks."""
+    parts = name.split("/")
+    if (any(part.startswith(".") or part == "node_modules" for part in parts)
+            or name in {"package.json", "package-lock.json"} or is_test_file(name)):
+        raise InvalidPathError("Private project file.")
+    suffix = Path(name).suffix.lower()
+    media_type = PUBLIC_TYPES.get(suffix)
+    if not media_type or project.is_symlink():
+        raise InvalidPathError("Unsupported asset.")
+    asset = resolve_project_path(project, name)
+    if (len(parts) == 2 and parts[0] == "audio" and suffix in AUDIO_TYPES
+            and asset == project / name and not asset.exists()):
+        name = f"public/{name}"
+        asset = resolve_project_path(project, name)
+    if asset != project / name or not asset.is_file():
+        raise InvalidPathError("Project preview serves regular project files.")
+    if media_type.startswith("text/"):
+        media_type += "; charset=utf-8"
+    return asset, media_type
 
 
 class ProjectPreviewHandler(BaseHTTPRequestHandler):
@@ -37,13 +65,7 @@ class ProjectPreviewHandler(BaseHTTPRequestHandler):
 
     def __init__(self, *args, project: Path, frame_ancestors: str, **kwargs):
         self.project = project
-        self.policy = (
-            "default-src 'self'; script-src 'self' 'unsafe-inline'; "
-            "style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; "
-            "media-src 'self' blob:; font-src 'self' data:; connect-src 'self'; "
-            "frame-src 'none'; object-src 'none'; base-uri 'self'; form-action 'self'; "
-            f"frame-ancestors {frame_ancestors}"
-        )
+        self.policy = PROJECT_CONTENT_POLICY + f"frame-ancestors {frame_ancestors}"
         super().__init__(*args, **kwargs)
 
     def do_GET(self):
@@ -60,21 +82,7 @@ class ProjectPreviewHandler(BaseHTTPRequestHandler):
             return
         try:
             name = unquote(urlsplit(self.path).path.removeprefix("/"), errors="strict") or "index.html"
-            parts = name.split("/")
-            if (any(part.startswith(".") or part == "node_modules" for part in parts)
-                    or name in {"package.json", "package-lock.json"} or is_test_file(name)):
-                raise InvalidPathError("Private project file.")
-            suffix = Path(name).suffix.lower()
-            media_type = PUBLIC_TYPES.get(suffix)
-            if not media_type or self.project.is_symlink():
-                raise InvalidPathError("Unsupported asset.")
-            asset = resolve_project_path(self.project, name)
-            if (len(parts) == 2 and parts[0] == "audio" and suffix in AUDIO_TYPES
-                    and asset == self.project / name and not asset.exists()):
-                name = f"public/{name}"
-                asset = resolve_project_path(self.project, name)
-            if asset != self.project / name or not asset.is_file():
-                raise InvalidPathError("Project preview serves regular project files.")
+            asset, media_type = public_project_asset(self.project, name)
             source = asset.open("rb")
         except (InvalidPathError, OSError, RuntimeError, UnicodeError, ValueError):
             self.send_error(404)
@@ -82,8 +90,6 @@ class ProjectPreviewHandler(BaseHTTPRequestHandler):
 
         with source:
             self.send_response(200)
-            if media_type.startswith("text/"):
-                media_type += "; charset=utf-8"
             self.send_header("Content-Type", media_type)
             self.send_header("Content-Security-Policy", self.policy)
             self.send_header("Cache-Control", "no-store")

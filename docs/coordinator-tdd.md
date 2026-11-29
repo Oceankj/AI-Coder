@@ -87,7 +87,7 @@ Both phases of the verify node check the same planned files in order, stopping a
 
 An absent project JavaScript module identified by the runner is routed deterministically to Coder when it matches the specified module paths (or no paths were specified). Red treats this as expected failure; Green treats it as an implementation defect. Imports outside the project, npm packages, test files, and paths conflicting with an explicitly specified module remain outside this shortcut. Other failures still use Tester diagnosis. Completion relies on Planner's criteria and Tester's executable coverage.
 
-When a test run reports SyntaxError, the executor performs `node --check` on project JavaScript files within a separate ten-second total limit, with the same project-only read boundary and minimal environment. A syntax failure in implementation goes to Coder; a syntax failure in a test goes to Tester. If syntax attribution is unavailable, the original failure is retained for diagnosis. This prevents a malformed imported application module from being mistaken for a broken test merely because the import failed before assertions.
+When a test run reports SyntaxError, the executor performs up to ten seconds of `node --check` on the implicated JavaScript files. It selects the ES module parser explicitly when the loader identifies the module. If a compiler error has no source location, the fallback also checks CommonJS before assigning the error to a typeless `.js` file. A verified syntax failure in the scoped test goes straight to Tester. A verified syntax failure in an implementation file goes straight to Coder, targeting just that file during Green repair. These paths skip the model diagnosis. If syntax attribution is unavailable, the original failure is retained for diagnosis.
 
 ## Running and verifying the workflow
 
@@ -95,7 +95,24 @@ Use Node.js 22.13+ for the runner. Install the backend dependencies, start both 
 
 Before executing a scoped test, the runner parses its static ES module imports when later features have pending implementation targets. A direct local import of a file assigned only to a later feature produces a static import check result. The workflow uses it to route the affected test file back to Tester within the existing repair limit. Dynamic imports and CommonJS `require` calls still use normal test execution and diagnosis.
 
-Each run stores role handoffs in `tasks.json`, Node executions in `checks.json`, and routing decisions and Coordinator reports in `events.jsonl`. Each check records its project-relative `testFile`. Before advancing a feature, the workflow records a separate full-suite Regression check with `testFile: null`. A regression failure pauses the run with the check ID and failure details. After workspace changes, retry verifies the feature files and the suite again. A blocked run keeps the current feature and spec in `run.json` across backend restarts. An interrupted active run is marked failed on startup. Completed runs expose their project ZIP through the download API.
+Planner can add `browserChecks` to a feature for a local stylesheet or an objective computed style on `index.html`. For example:
+
+```json
+{
+  "stylesheets": ["styles.css"],
+  "computedStyles": [
+    {"selector": "#pattern-output", "property": "white-space", "allowedValues": ["pre", "pre-wrap", "break-spaces"]}
+  ]
+}
+```
+
+An empty `testFiles` list is valid when the feature has browser checks. The runner uses a fresh, offline headless Chrome context and serves public workspace assets through the same file policy as preview. It compares loaded stylesheet URLs and computed styles, then records the observations. Browser assertion failures go to Coder within the existing repair budget. Browser setup and invalid selector errors block the run without a model diagnosis. Node tests and headless checks run in the same Red and Green steps. Regression rechecks the Node suite and browser checks for the current and completed features.
+
+The Node regression suite uses the same per-file command as Red and Green. It
+starts a fresh process for each test file, aggregates the outcomes in one
+record, and shares one timeout budget across the suite.
+
+Each run stores role handoffs in `tasks.json`, Node and Chrome checks in `checks.json`, and routing decisions and Coordinator reports in `events.jsonl`. Scoped Node checks include the project-relative `testFile`. The `command` field identifies headless Chrome checks. A regression failure pauses the run with the check ID and failure details. After workspace changes, retry verifies the feature files and the suite again. A blocked run keeps the current feature and spec in `run.json` across backend restarts. An interrupted active run is marked failed on startup. Completed runs expose their project ZIP through the download API.
 
 Planner assigns target and related paths. The workflow sends bounded file contents to Tester and Coder and writes their validated responses using role-scoped permissions. Both roles can use `readFile` for missing context. Each agent invocation has a model-call, tool-call, and consecutive-tool-error limit in `agents/runtime.py`; graph repairs have a separate limit. LangGraph publishes tasks and records submissions through the existing storage service. Both verification phases call the same execution service as the MCP `runChecks` tool.
 

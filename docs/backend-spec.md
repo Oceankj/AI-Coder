@@ -411,7 +411,6 @@ run has a fixed download. If the ZIP is missing, the download route returns
 
 The ZIP contains the project files present when that run completed, at their
 project paths, plus
-`RUNNING.md` with instructions (open `index.html`, or serve the folder with
-`python3 -m http.server` if the browser blocks module scripts from disk; run
-`npm ci --ignore-scripts` when a lockfile is present, then `npm test` if a test script exists or `node --test` otherwise). If the project already has a `RUNNING.md`, the project's file is
-kept.
+`RUNNING.md` with instructions for serving the app locally, installing locked
+dependencies with `npm ci --ignore-scripts`, and running the Node tests one file
+per process. If the project already has a `RUNNING.md`, the project's file is kept.

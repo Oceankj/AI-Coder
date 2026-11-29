@@ -283,26 +283,24 @@ to the workspace's `project/` folder and follows the
 | `writeFile` | `path` string, `content` string | Text `Wrote <path> (<bytes> bytes).` Creates missing folders and replaces the whole file | Invalid path, role not allowed, content larger than 200,000 bytes, or the path is a folder |
 | `runChecks` | optional `path` naming one existing project test file | `{testFile, outcome, passed, failed, exitCode, timedOut, log}`: `outcome` is `"passed"` or `"failed"`, `exitCode` is `null` after a timeout, `log` is the last 4,000 characters of the output. The same execution is appended to `checks.json` (with the last 20,000 characters) | Role is not the Tester, no `*.test.js` file exists, or Node.js is missing |
 
-LangGraph records agent results directly in storage. `failed` in `runChecks` counts failed and cancelled tests.
+LangGraph records agent results directly in storage. `failed` in `runChecks` counts failed and cancelled tests. A file that exits successfully without registering a passing case also contributes one failure to the aggregate suite.
 
 ### `runChecks` command
 
-With a path, the runner executes that file directly. Registered `node:test` cases emit TAP. A file with zero passing cases cannot pass verification. Omitting the path runs the project suite.
+With a path, the runner executes that file directly. Registered `node:test` cases emit TAP. Omitting the path enumerates the workspace's test files and runs the same command in a fresh process for each file. Results are aggregated into one record with `testFile: null`. Each file must register at least one passing case.
 
 ```text
 node --permission --allow-fs-read=<project> --test-reporter=tap ./path/to/example.test.js
-node --permission --allow-fs-read=<project> --test --test-isolation=none --test-reporter=tap "**/*.test.js"
 ```
 
 - Only `*.test.js` files run, not other names `node --test` accepts by default
   (`test/x.js`, `x-test.js`), which the Coder could write.
 - Node's permission model keeps the generated code inside `project/`: reading
   or writing elsewhere fails with `ERR_ACCESS_DENIED`, and starting other
-  programs is blocked. `--test-isolation=none` runs all files in one process
-  so the limits apply to every test.
-- The process gets only `PATH` as its environment, and is killed after the
-  timeout (60 seconds by default). When the agent is cancelled, the server and
-  `node` stop as well, and nothing is recorded.
+  programs is blocked. The same limits apply to every test process.
+- Each process gets only `PATH` as its environment. A suite shares one timeout
+  budget (60 seconds by default). When it runs out, the active process stops
+  and the result identifies the file. Cancellation also stops the active process.
 - Requires Node.js 22.13 or later.
 
 ### Results on the wire

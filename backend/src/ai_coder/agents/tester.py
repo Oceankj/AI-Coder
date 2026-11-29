@@ -4,7 +4,7 @@
 
 from enum import StrEnum
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, ConfigDict, Field
 
 from ai_coder.agents.tools import FileContent, package_request_tool
 from ai_coder.models import AgentRole
@@ -20,68 +20,54 @@ class Decision(StrEnum):
 
 
 class Assessment(BaseModel):
+    model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
+
     decision: Decision
     reason: str = Field(min_length=1)
 
 
 class Tester:
     SYSTEM_PROMPT = (
-        "You are the Tester. Verify observable behavior against the spec and acceptance criteria. "
-        "Own black-box tests and evidence-based diagnosis. Leave implementation changes to the Coder. "
-        "Follow the task instructions and return the requested output format."
+        "You are the Tester. Write black-box tests and diagnose failures using recorded evidence."
     )
 
     def __init__(self, runtime):
         self.runtime = runtime
 
     async def write_cases(self, task, *, apply_output, task_record=None):
+        browser = (
+            " For DOM tests, use jsdom and the planned initializer and selectors. Use an explicit origin "
+            "for localStorage. Reset the module between independent tests and restore storage for a reload test. "
+            "Register cleanup before assertions to close windows and restore globals. Leave layout and download checks to a real browser."
+            if task.get("testPackages", {}).get("jsdom") else ""
+        )
         await self.runtime.execute(
             AgentRole.TESTER, self.SYSTEM_PROMPT, task,
-            instructions="Tester author. Return the complete content of the designated black-box test file. "
-            "Preserve existing cases that still match the spec. Use the supplied related tests and public interfaces. "
-            "Write new cases for the current feature's criteria only. Do not import a module "
-            "that a later feature still needs to implement. "
-            "A target with null content is a new file. Generate it directly. "
-            "Use readFile only if essential test context is missing or marked omitted. "
-            "Register each case in this test file unconditionally. Do not guard test registration "
-            "on an import or variable initialized inside another test; imports may fail in Red, but all "
-            "intended tests must still be registered and run in Green. "
-            "Make each test trigger the behavior it asserts. Never conditionally skip a click or event "
-            "because a handler is absent; assert the handler exists or dispatch the event and fail if it does not work. "
-            "Do not invent DOM selectors or storage keys absent from the spec; define a consistent public "
-            "interface in the tests that Coder can implement, and avoid module cache leaking between tests. "
-            "For independent DOM tests import a fresh module instance or explicitly reset its state. "
-            "A reload test must preserve storage from the first page, restore it into the new page at the "
-            "same origin, and load a fresh module; do not clear the data being tested. "
-            "Register cleanup with t.after or afterEach before assertions so failed tests also restore globals. "
-            "Use node:test and node:assert/strict. Node has no browser DOM by default. "
-            "Use Node built-ins or approved packages "
-            "declared in the workspace package.json. Use planned implementation paths and public interfaces. "
-            "When testPackages lists jsdom, use it for DOM tests. Construct a DOM with an explicit origin "
-            "for localStorage, and call the planned initialization function with its window or document. "
-            "Close the window in test cleanup. Keep layout and browser download checks for a real browser. "
-            "Restore any globals you replace. Use requestPackage if an essential capability requires an extra npm dependency. "
-            "Correct a test only for an identified defect or revised spec.",
+            instructions="Tester author. Return the complete content of target.path using node:test and node:assert/strict. "
+            "Test the current feature's criteria and preserve valid existing cases. Use planned public interfaces. "
+            "The workflow checks browserChecks separately. Use Node tests for the remaining behavior. "
+            "Do not use laterImplementationFiles, including via dynamic import or require. "
+            "Register each case in this test file unconditionally. Trigger the behavior under test and "
+            "fail if its handler is missing. Use readFile only for tests or package.json. "
+            "Use approvedPackages or testPackages and requestPackage for an essential missing dependency."
+            + browser,
             stage="Tester author",
-            tools=[package_request_tool(task.get("testPackages", {}))], use_file_tools=True,
+            tools=[package_request_tool(task.get("testPackages", {}), task.get("approvedPackages", {}))], use_file_tools=True,
             schema=FileContent, apply_output=apply_output, task_record=task_record,
         )
 
     async def assess_execution(self, task, phase, *, task_record=None):
         red = phase == "Red"
         prompt = (
-            f"Tester diagnosis ({phase}). Compare this exact execution against the feature criteria. "
-            "Report test_invalid for faulty or inadequate tests, including incomplete DOM mocks or "
-            "test setup that fails before assertions. Report blocked only when the runner cannot "
-            "support the required behavior or requirements need user input. "
+            f"Tester diagnosis ({phase}). Compare runner evidence to this feature's criteria. "
+            "Report test_invalid for faulty tests, incomplete setup, or tests that rely on laterImplementationFiles. "
+            "Report blocked when the runner cannot support the behavior or the user must clarify. "
+            "Report unknown when evidence is insufficient for a diagnosis. "
             + (
-                "Report expected_failure when the required implementation is not written yet, "
-                "including MODULE_NOT_FOUND for the implementation path named in the spec, even if import fails before assertions; "
-                "a missing function in the browser starter's app.js can also be an expected failure. "
-                "already_passing only when covered and all tests pass."
+                "Report expected_failure for missing current-feature behavior, even when a module or export is absent. "
+                "Report already_passing when coverage is adequate and all tests pass."
                 if red
-                else "Report implementation_defect when required implementation files are missing, "
-                     "incomplete, or produce incorrect behavior. Missing implementation is not blocked."
+                else "Report implementation_defect for missing or incorrect current-feature implementation."
             )
         )
         response = await self.runtime.execute(

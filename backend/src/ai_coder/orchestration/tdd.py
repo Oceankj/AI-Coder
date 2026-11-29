@@ -15,18 +15,19 @@ from ai_coder.agents.coder import Coder
 from ai_coder.agents.coordinator import Coordinator
 from ai_coder.agents.planner import Planner
 from ai_coder.agents.runtime import AgentBudgetExceeded, AgentExecutionError, AgentRuntime, TaskRecord
-from ai_coder.agents.tools import FileBatch, FileSnapshot
+from ai_coder.agents.tools import FileSnapshot
 from ai_coder.agents.tester import Assessment, Decision, Tester
 from ai_coder.llm.errors import LLMError
 from ai_coder.models import RUN_STOP_REQUESTED, AgentRole, TaskFeature
 from ai_coder.mcp.tools.files import MAX_FILE_BYTES, FileTools
 from ai_coder.mcp.tools.scope import ToolScope
 from ai_coder.workspaces.browser import BROWSER_STARTER_FILES, has_unimplemented_browser_entry, seed_browser_project
-from ai_coder.workspaces.checks import IMPORT_SCOPE_CHECK, run_checks
+from ai_coder.workspaces.browser_checks import BROWSER_CHECK_COMMAND, BrowserChecks, run_browser_checks
+from ai_coder.workspaces.checks import IMPORT_SCOPE_CHECK, SYNTAX_FAILURE, run_checks
 from ai_coder.workspaces.environment import (
     BROWSER_TEST_PACKAGES, PackageInstallError, PackageRequested, missing_npm_package, install_approved_packages,
 )
-from ai_coder.workspaces.permissions import authorize_read, authorize_write, can_read, is_test_file
+from ai_coder.workspaces.permissions import authorize_read, can_read, is_test_file
 
 
 Route = Literal["tests", "code", "advance", "pause"]
@@ -50,7 +51,10 @@ class State(TypedDict, total=False):
 
 
 def needs_file_plan(features):
-    return any(not feature.get("testFiles") or not feature.get("implementationFiles") for feature in features)
+    return any(
+        not feature.get("implementationFiles") or not (feature.get("testFiles") or feature.get("browserChecks"))
+        for feature in features
+    )
 
 
 class WorkflowBlock(Exception):
@@ -93,7 +97,7 @@ class TDDRun:
             )
             limit = 1
         plan = await Planner(self.runtime).specify(payload, limit=limit, task_record=TaskRecord())
-        features = [feature.model_dump() for feature in plan.features]
+        features = [feature.model_dump(exclude_none=True) for feature in plan.features]
         if legacy:
             features = previous[:index] + [
                 {**planned, "title": original["title"], "criteria": original["criteria"]}
@@ -127,6 +131,8 @@ class TDDRun:
         return task
 
     def browser_test_packages(self, state):
+        if not any(feature.get("testFiles") for feature in state.get("features", [])):
+            return {}
         planned_html = any(
             path.lower().endswith(".html")
             for feature in state.get("features", []) for path in feature.get("implementationFiles", [])
@@ -160,8 +166,7 @@ class TDDRun:
         execution = state.get("execution") or {}
         if execution.get("outcome") == "failed" and execution.get("testFile") in paths:
             paths = [execution["testFile"]]
-        groups = [[path] for path in paths]
-        await self.generate_files(state, "tests", AgentRole.TESTER, groups, Tester(self.runtime).write_cases)
+        await self.generate_files(state, "tests", AgentRole.TESTER, paths, Tester(self.runtime).write_cases)
 
     async def check(self, state, phase: Phase):
         await self.prepare_browser_tests(state)
@@ -178,24 +183,44 @@ class TDDRun:
             if check.outcome == "failed":
                 break
             passed_files.append(path)
+        else:
+            if browser := feature.get("browserChecks"):
+                browser_result = await run_browser_checks(self.storage, self.ctx, [BrowserChecks.model_validate(browser)])
+                self.storage.record_checks(
+                    self.ctx, browser_result, feature_number=state["index"] + 1, phase=phase, scope="headless Chrome",
+                )
+                if phase == "Green" or browser_result.outcome == "failed" or not passed_files:
+                    check = browser_result
         result = check.to_json()
         result["passedTestFiles"] = passed_files
         result["log"] = check.log if len(check.log) <= 4000 else check.log[:500] + "\n…\n" + check.log[-3500:]
-        if check.outcome == "failed":
+        if (check.outcome == "failed" and check.command != BROWSER_CHECK_COMMAND
+                and not SYNTAX_FAILURE.match(result["log"])):
             package = missing_npm_package(result["log"])
             if package:
                 raise PackageRequested(package)
         return {"execution": result}
 
     async def check_regression(self, state):
-        suite = await run_checks(self.storage, self.ctx)
-        self.storage.record_checks(self.ctx, suite, feature_number=state["index"] + 1, phase="Regression")
+        checked_features = state["features"][:state["index"] + 1]
+        if (any(feature.get("testFiles") for feature in checked_features)
+                or any(is_test_file(file.path) for file in self.storage.list_project_files(self.ctx))):
+            suite = await run_checks(self.storage, self.ctx)
+            self.record_regression(state, suite)
+        plans = [
+            BrowserChecks.model_validate(feature["browserChecks"])
+            for feature in checked_features if feature.get("browserChecks")
+        ]
+        if plans:
+            suite = await run_browser_checks(self.storage, self.ctx, plans)
+            self.record_regression(state, suite)
+
+    def record_regression(self, state, suite):
+        scope = "headless Chrome" if suite.command == BROWSER_CHECK_COMMAND else None
+        self.storage.record_checks(self.ctx, suite, feature_number=state["index"] + 1, phase="Regression", scope=scope)
         if suite.outcome == "failed":
             failure = next((line.strip() for line in suite.log.splitlines()
-                            if line.lstrip().startswith("not ok ")), suite.outcome)
-            location = re.search(r"^\s*location: (.+)$", suite.log, re.MULTILINE)
-            if location:
-                failure += " at " + location.group(1)
+                            if line.lstrip().startswith("not ok ")), suite.log.split("\n", 1)[0])
             raise WorkflowBlock(
                 f"Project regression check {suite.id} failed after the feature tests passed. "
                 f"Resolve the suite failure and retry. {failure[:500]}"
@@ -267,9 +292,21 @@ class TDDRun:
 
     async def assess(self, state: State, phase: Phase):
         check = state["execution"]
-        missing = self.missing_implementation(state) if check["outcome"] == "failed" and not check["timedOut"] else None
-        syntax = re.search(r"\[runChecks\] Syntax error in (test|implementation) file: ([^\n]+)", check.get("log", ""))
-        if check.get("command") == IMPORT_SCOPE_CHECK:
+        syntax = SYNTAX_FAILURE.match(check.get("log", ""))
+        missing = None
+        browser_check = check.get("command") == BROWSER_CHECK_COMMAND
+        if not browser_check and not syntax and check["outcome"] == "failed" and not check["timedOut"]:
+            missing = self.missing_implementation(state)
+        diagnosis_role = None
+        if browser_check:
+            if check["exitCode"] is None:
+                decision = Decision.BLOCKED
+            elif self.passed(state):
+                decision = Decision.ALREADY_PASSING
+            else:
+                decision = Decision.EXPECTED_FAILURE if phase == "Red" else Decision.IMPLEMENTATION_DEFECT
+            assessment = Assessment(decision=decision, reason=check["log"])
+        elif check.get("command") == IMPORT_SCOPE_CHECK:
             assessment = Assessment(decision=Decision.TEST_INVALID, reason=check["log"])
         elif check.get("testFile") and check["exitCode"] == 0 and check["passed"] == 0:
             assessment = Assessment(
@@ -294,7 +331,10 @@ class TDDRun:
                 reason=f"The required implementation module {missing} has not been created.",
             )
         else:
+            diagnosis_role = AgentRole.TESTER
             task = {**self.feature_input(state), "execution": check, "clarification": state.get("clarification")}
+            if unavailable := self.upcoming_implementation_files(state):
+                task["laterImplementationFiles"] = sorted(unavailable)
             if path := check.get("testFile"):
                 files = FileTools(ToolScope(self.storage, self.ctx, AgentRole.TESTER))
                 content = files.read_file(path)
@@ -335,7 +375,7 @@ class TDDRun:
             self.ctx,
             "diagnosis",
             f"Execution {state['execution']['id']}: {assessment.decision.value} — {assessment.reason}",
-            role=AgentRole.TESTER,
+            role=diagnosis_role,
         )
         return {"assessment": assessment.model_dump(mode="json"), "route": route}
 
@@ -363,24 +403,28 @@ class TDDRun:
         await self.prepare_browser_tests(state)
         feature = state["features"][state["index"]]
         paths = feature["implementationFiles"]
-        groups = [paths] if feature.get("implementTogether") else [[path] for path in paths]
-        await self.generate_files(state, "code", AgentRole.CODER, groups, Coder(self.runtime).implement)
+        if state.get("phase") == "Green":
+            syntax = SYNTAX_FAILURE.match((state.get("execution") or {}).get("log", ""))
+            if syntax and syntax[1] == "implementation" and syntax[2] in paths:
+                paths = [syntax[2]]
+        await self.generate_files(
+            state, "code", AgentRole.CODER, paths, Coder(self.runtime).implement,
+        )
 
-    async def generate_files(self, state, step, role, groups, generate):
+    async def generate_files(self, state, step, role, paths, generate):
         files = FileTools(ToolScope(self.storage, self.ctx, role))
         feature = state["features"][state["index"]]
         start = state.get("file_index", 0)
-        for index in range(start, len(groups)):
-            paths = groups[index]
+        for index, path in enumerate(paths[start:], start=start):
             if index != start:
                 self.save_checkpoint(step, {**state, "file_index": index})
-            task = self.file_input(state, files, feature, paths)
+            task = self.file_input(state, files, feature, path)
             await generate(
-                task, apply_output=partial(self.write_outputs, files, paths),
+                task, apply_output=partial(self.write_output, files, path),
                 task_record=self.task_record(state),
             )
 
-    def file_input(self, state, files, feature, paths):
+    def file_input(self, state, files, feature, target_path):
         task = self.feature_input(state)
         role = files.scope.role
         remaining = MAX_FILE_CONTEXT_CHARS
@@ -398,20 +442,18 @@ class TDDRun:
                 remaining -= len(content)
             return FileSnapshot(path=path, content=content).model_dump(exclude={"omitted"})
 
-        targets = [snapshot(path) for path in paths]
-        if len(targets) == 1:
-            task["target"] = targets[0]
-        else:
-            task["targets"] = targets
+        task["target"] = snapshot(target_path)
         related = [*feature.get("relatedFiles", []), *feature["testFiles"], *feature["implementationFiles"]]
         if role == AgentRole.CODER:
             task["tests"] = [snapshot(path) for path in feature["testFiles"]]
             related = [path for path in related if path not in feature["testFiles"]]
             if state.get("browser_starter"):
                 related.extend(BROWSER_STARTER_FILES)
+        elif unavailable := self.upcoming_implementation_files(state):
+            task["laterImplementationFiles"] = sorted(unavailable)
         task["relatedFiles"] = [
             snapshot(path) for path in dict.fromkeys(related)
-            if path not in paths and can_read(role, path)
+            if path != target_path and can_read(role, path)
         ]
         if packages := self.storage.approved_packages(self.ctx):
             task["approvedPackages"] = packages
@@ -429,29 +471,16 @@ class TDDRun:
             task["clarification"] = state["clarification"]
         return task
 
-    def write_outputs(self, files, paths, result, written_paths):
-        outputs = result.files if isinstance(result, FileBatch) else [result]
-        if len(outputs) != len(paths):
-            raise AgentExecutionError("File response count does not match the planned targets.")
-        role, project = files.scope.role, files.scope.project_dir
+    def write_output(self, files, path, result, written_paths):
+        if not result.content.strip() or len(result.content.encode("utf-8")) > MAX_FILE_BYTES:
+            raise AgentExecutionError("File output is empty or oversized.")
         try:
-            locations = [authorize_write(role, project, path) for path in paths]
-            if len(set(locations)) != len(paths) or any(
-                location in other.parents for location in locations for other in locations
-            ):
-                raise AgentExecutionError("Planned paths resolve to overlapping targets.")
-            for location, output in zip(locations, outputs, strict=True):
-                if (not output.content.strip() or len(output.content.encode("utf-8")) > MAX_FILE_BYTES
-                        or location.is_dir() or any(parent.is_file() for parent in location.parents)):
-                    raise AgentExecutionError("File output is empty, oversized, or targets an invalid location.")
-            for path, output in zip(paths, outputs, strict=True):
-                files.write_file(path, output.content)
-                written_paths.append(path)
-                self.storage.append_event(
-                    self.ctx, "tool_result", f"{role.value} → writeFile: completed", role=role,
-                )
+            files.write_file(path, result.content)
         except (OSError, ValueError) as error:
-            raise WorkflowBlock("Could not write the planned file targets.") from error
+            raise WorkflowBlock(f"Could not write planned file {path}.") from error
+        written_paths.append(path)
+        role = files.scope.role
+        self.storage.append_event(self.ctx, "tool_result", f"{role.value} → writeFile: completed", role=role)
 
     def advance(self, state):
         self.storage.append_event(self.ctx, "feature_completed", state["features"][state["index"]]["title"])
@@ -571,6 +600,11 @@ class TDDRun:
     def initial_state(self):
         saved = self.run_record().continuation or {}
         state = {"index": 0, "resume_node": "plan", **saved}
+        if state.get("features"):
+            state["features"] = [
+                {key: value for key, value in feature.items() if key != "implementTogether"}
+                for feature in state["features"]
+            ]
         step = state["resume_node"]
         if step in {"environment_gate", "architecture", "environment", "environment_fix"}:
             step = state.get("environment_return") or "tests"
@@ -578,7 +612,7 @@ class TDDRun:
         evidence = state.get("execution") or {}
         if needs_file_plan(pending):
             step = "plan"
-        elif pending and not evidence.get("testFile"):
+        elif pending and not evidence.get("testFile") and evidence.get("command") != BROWSER_CHECK_COMMAND:
             # Older suite-only evidence cannot justify a scoped repair or advance.
             if step in {"red_review", "diagnose", "advance"} or (evidence and step in {"tests", "code"}):
                 green = step in {"diagnose", "advance"} or state.get("phase") == "Green"

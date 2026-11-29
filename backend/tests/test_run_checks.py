@@ -69,7 +69,53 @@ def test_passing_tests_are_recorded(storage, context):
     assert (result["passed"], result["failed"], result["exitCode"], result["timedOut"]) == (2, 0, 0, False)
     [execution] = storage.list_check_executions(context)
     assert execution.outcome == "passed" and execution.passed == 2
-    assert "--test-isolation=none" in execution.command
+    assert execution.test_file is None
+    assert "one process per test file" in execution.command
+
+
+def test_suite_runs_top_level_await_tests_in_separate_processes(storage, context):
+    for path in ("[a].test.js", "nested/awaited.test.js"):
+        write(storage, context, path, TEST_HEADER + (
+            "await test('runs to completion', async () => {\n"
+            "  assert.equal(globalThis.fixtureValue, undefined);\n"
+            "  globalThis.fixtureValue = 'set';\n"
+            "});\n"
+        ))
+    scoped = asyncio.run(run_project_checks(storage, context, test_file="[a].test.js"))
+    suite = asyncio.run(run_project_checks(storage, context, timeout_seconds=5))
+    assert scoped.outcome == suite.outcome == "passed"
+    assert (scoped.passed, suite.passed) == (1, 2)
+    assert "[runChecks] [a].test.js" in suite.log
+    assert "[runChecks] nested/awaited.test.js" in suite.log
+
+
+def test_suite_fails_when_one_file_registers_no_passing_test(storage, context):
+    write(storage, context, "a.test.js", TEST_HEADER + "test('passes', () => {});")
+    write(storage, context, "b.test.js", "// no registered tests")
+    result = asyncio.run(run_project_checks(storage, context))
+    assert result.outcome == "failed"
+    assert (result.passed, result.failed, result.exit_code) == (1, 1, 1)
+    assert result.log.startswith("not ok - b.test.js:")
+
+
+def test_suite_shares_timeout_across_files(storage, context, monkeypatch):
+    for path in ("a.test.js", "b.test.js", "c.test.js"):
+        write(storage, context, path, "// tested via the runner stub")
+    clock = iter([0, 4])
+    monkeypatch.setattr("ai_coder.workspaces.checks.monotonic", lambda: next(clock))
+    calls = []
+
+    async def execute(_project, args, seconds):
+        calls.append((args[-1], seconds))
+        if args[-1] == "./a.test.js":
+            return 0, False, "# pass 1\n"
+        return None, True, ""
+
+    monkeypatch.setattr("ai_coder.workspaces.checks._run_command", execute)
+    result = asyncio.run(run_project_checks(storage, context, timeout_seconds=5))
+    assert calls == [("./a.test.js", 5), ("./b.test.js", 1)]
+    assert result.timed_out and result.passed == 1
+    assert result.log.startswith("not ok - b.test.js: Test execution timed out.")
 
 
 def test_failing_test_is_recorded_with_its_output(storage, context):
@@ -101,9 +147,13 @@ def test_runner_failure_before_tap_counts_is_recorded_as_failure(storage, contex
 
 
 @pytest.mark.parametrize("filename,owner", [("playlist.js", "implementation"), ("syntax.test.js", "test")])
-def test_parser_failure_identifies_the_file_owner(storage, context, filename, owner):
+@pytest.mark.parametrize("package_type", ["module", "typeless"])
+def test_parser_failure_identifies_the_file_owner(storage, context, filename, owner, package_type):
+    if package_type == "typeless":
+        write(storage, context, "package.json", "{}\n")
+        write(storage, context, "a-legacy.js", "return;\n")
     write(storage, context, "syntax.test.js", TEST_HEADER + "import { add } from './playlist.js';\ntest('add', () => assert.equal(add(1,2),3));")
-    write(storage, context, filename, "function unfinished( {\n")
+    write(storage, context, filename, TEST_HEADER + "for (const value of ['0', 0, '-2', -2) {}\n")
     result = asyncio.run(run_project_checks(storage, context, timeout_seconds=30))
     assert result.outcome == "failed"
     assert f"[runChecks] Syntax error in {owner} file: {filename}" in result.log
