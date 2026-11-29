@@ -531,10 +531,21 @@ def test_skipped_target_repairs_only_that_file_and_never_advances(settings, monk
         ] * 2
 
 
-@pytest.mark.parametrize("entry", ["green", "red_review"])
-def test_project_regression_blocks_without_feature_repair_and_rechecks_on_resume(settings, monkeypatch, entry):
+@pytest.mark.parametrize(("entry", "edit"), [
+    ("green", None), ("red_review", "empty"), ("red_review", "missing_module"),
+])
+def test_project_regression_blocks_without_feature_repair_and_rechecks_on_resume(settings, monkeypatch, entry, edit):
     provider = ScriptedGemini()
-    monkeypatch.setattr(AsyncModels, "generate_content", AsyncMock(side_effect=structured_gemini(provider)))
+
+    def generate(**kwargs):
+        reply = provider(**kwargs)
+        if fixture_prompt(**kwargs).startswith("Coder."):
+            reply.candidates[0].content.parts[0].text = json.dumps(
+                {"content": "exports.add = (a, b) => a + b;"}
+            )
+        return reply
+
+    monkeypatch.setattr(AsyncModels, "generate_content", AsyncMock(side_effect=structured_gemini(generate)))
     app = create_app(replace(settings, gemini_api_key="fixture", max_repairs=0))
     with TestClient(app) as client:
         storage = app.state.storage
@@ -555,13 +566,19 @@ def test_project_regression_blocks_without_feature_repair_and_rechecks_on_resume
         result = storage.get_run(ws, run.id)
         assert result.status == "blocked" and "older behavior" in result.error
         assert result.continuation["resume_node"] == "regression" and result.repair_count == 0
+        assert result.continuation["phase"] == ("Green" if entry == "green" else "Red")
         checks = storage.list_check_executions(context)
         assert [(c.test_file, c.outcome) for c in checks] == [("add.test.js", "passed"), (None, "failed")]
 
         unrelated.write_text(passing)
         # Workspace edits during a pause can invalidate an earlier feature verdict.
-        if entry == "red_review":
+        if edit == "empty":
             target.write_text("// no registered tests")
+        elif edit == "missing_module":
+            target.write_text(
+                "require('node:test')('adds', () => "
+                "require('node:assert/strict').equal(require('./add.cjs').add(1, 2), 3));"
+            )
         client.portal.call(app.state.runs.resume, context, "Recheck")
         client.portal.call(app.state.scheduler.wait_idle)
         result = storage.get_run(ws, run.id)
@@ -570,9 +587,16 @@ def test_project_regression_blocks_without_feature_repair_and_rechecks_on_resume
             assert [(c.test_file, c.outcome) for c in storage.list_check_executions(context)[2:]] == [
                 ("add.test.js", "passed"), (None, "passed")
             ]
-        else:
+        elif edit == "empty":
             assert result.status == "blocked" and "No test passed in add.test.js" in result.error
-        assert provider.implementations == 0
+        else:
+            assert result.status == "completed", result.error
+            assert result.repair_count == 0
+            assert any(
+                e.type == "checks" and "Red" in e.message and "(failed)" in e.message
+                for e in storage.list_events(context)
+            )
+        assert provider.implementations == int(edit == "missing_module")
 
 
 def test_node_exit_timeout_releases_next_run_in_workspace(settings, tmp_path, monkeypatch):

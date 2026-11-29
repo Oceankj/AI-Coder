@@ -19,6 +19,7 @@ REGISTRY_VERSION = re.compile(r"^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-
 NPM_ERROR_CODE = re.compile(r"(?:npm error code|npm ERR! code) ([A-Z][A-Z0-9_]+)")
 MISSING_PACKAGE = re.compile(r"Cannot find (?:module|package) ['\"]([^'\"]+)['\"]")
 INSTALL_MARKER = ".ai-coder-install.json"
+BROWSER_TEST_PACKAGES = {"jsdom": "27.4.0"}
 
 
 class PackageInstallError(Exception):
@@ -52,8 +53,13 @@ def package_reply(package: str, message: str) -> str | None:
     raise ValueError(f"Reply with approve {package}@<version> or decline {package}.")
 
 
-async def install_approved_packages(project: Path, packages: dict[str, str], *, timeout_seconds: float = DEFAULT_SETUP_TIMEOUT_SECONDS) -> str:
-    """Install explicitly approved registry dependencies."""
+async def install_approved_packages(
+    project: Path, packages: dict[str, str], *, test_packages: dict[str, str] | None = None,
+    timeout_seconds: float = DEFAULT_SETUP_TIMEOUT_SECONDS,
+) -> str:
+    """Install the workspace's approved packages and fixed test dependencies."""
+    test_packages = test_packages or {}
+    packages = {**test_packages, **packages}
     manifest_path = project / "package.json"
     for name in ("package.json", "package-lock.json", "node_modules", ".npm-home", ".npm-cache", INSTALL_MARKER):
         if (project / name).is_symlink():
@@ -86,9 +92,15 @@ async def install_approved_packages(project: Path, packages: dict[str, str], *, 
     if (regular.keys() - packages.keys()
             or any(packages.get(name) != version for name, version in development.items())):
         raise PackageInstallError("Remove unapproved dependency declarations from package.json before retrying.")
-    dependencies = {name: version for name, version in packages.items() if name not in development}
+    # Existing declarations retain their dependency group.
+    dev_names = development.keys() | (test_packages.keys() - regular.keys())
+    dev_dependencies = {name: packages[name] for name in sorted(dev_names)}
+    dependencies = {name: version for name, version in packages.items() if name not in dev_names}
     if dependencies != regular:
         manifest["dependencies"] = dependencies
+    if dev_dependencies != development:
+        manifest["devDependencies"] = dev_dependencies
+    if dependencies != regular or dev_dependencies != development:
         manifest_path.write_text(json.dumps(manifest, indent=2) + "\n")
 
     lock_path = project / "package-lock.json"

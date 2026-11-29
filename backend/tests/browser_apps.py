@@ -22,9 +22,10 @@ def tdd():
 
 def codex():
     """Real HTTP/gateway/adapter conversion, with local login and model transport stubbed."""
-    async def run(self, prompt, schema, tools):
-        return self._decision(json.dumps({"content": "Hello from the Codex fixture.", "tool_calls": []}),
-                              {"input_tokens": 7, "output_tokens": 3}, tools, 1)
+    async def run(self, prompt, schema):
+        return json.dumps({"content": "Hello from the Codex fixture.", "tool_calls": []}), {
+            "input_tokens": 7, "output_tokens": 3,
+        }
 
     patch.object(CodexAdapter, "configured", new_callable=PropertyMock, return_value=True).start()
     patch.object(CodexAdapter, "login_configured", new=AsyncMock(return_value=True)).start()

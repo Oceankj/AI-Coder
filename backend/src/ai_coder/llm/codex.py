@@ -12,12 +12,11 @@ import shutil
 import tempfile
 from pathlib import Path
 from time import perf_counter
-from uuid import uuid4
 
 from ai_coder.config import CodexTransport, Provider
 from ai_coder.llm.codex_app_server import AppServerError, CodexAppServer, stop_process
-from ai_coder.llm.codex_tool_calls import (
-    normalize_structured_content, structured_content_schema, tool_reply_schema, validated_tool_arguments,
+from ai_coder.llm.structured_output import (
+    InvalidToolReply, parse_tool_reply, structured_content_schema, tool_reply_schema,
 )
 from ai_coder.llm.errors import LLMError
 
@@ -32,7 +31,6 @@ For a final answer use an empty tool_calls array and put the answer in content a
 Use the previous tool results and never repeat a successful write without a reason.
 """
 
-MAX_REPLY_TOOL_CALLS = 8
 CODEX_REASONING_EFFORT = "low"
 FILE_AUTH_OVERRIDE = 'cli_auth_credentials_store="file"'
 ISOLATED_FLAGS = (
@@ -113,17 +111,22 @@ class CodexAdapter:
             "available_tools": tools,
         }
         instructions = TRANSPORT_INSTRUCTIONS
-        options = {}
         if response_schema is None:
             instructions += "For tool calls, set content to an empty string.\n"
         else:
             response_schema = structured_content_schema(response_schema)
-            options["response_schema"] = response_schema
             instructions += "For tool calls, set content to null. For final answers, return the content object.\n"
         schema = tool_reply_schema(tools, response_schema)
-        prompt = instructions + json.dumps(payload, ensure_ascii=False)
+
+        async def decide(turn_payload):
+            prompt = instructions + json.dumps(turn_payload, ensure_ascii=False)
+            started = perf_counter()
+            final, usage = await self._run(prompt, schema)
+            duration = round((perf_counter() - started) * 1000, 2)
+            return self._decision(final, usage, tools, duration, response_schema=response_schema)
+
         try:
-            return await self._run(prompt, schema, tools, **options)
+            return await decide(payload)
         except InvalidReply as error:
             if not error.retryable:
                 raise
@@ -132,9 +135,7 @@ class CodexAdapter:
                 "instruction": "Return a valid, non-empty response. No calls from the rejected reply reached the tools. "
                                "Follow the output schema for the final answer or tool calls.",
             }
-            corrected_prompt = instructions + json.dumps({**payload, "correction": correction},
-                                                                    ensure_ascii=False)
-            result = await self._run(corrected_prompt, schema, tools, **options)
+            result = await decide({**payload, "correction": correction})
             result["usage"] = {
                 key: error.usage[key] + value if error.usage.get(key) is not None and value is not None else None
                 for key, value in result["usage"].items()
@@ -142,10 +143,9 @@ class CodexAdapter:
             result["timing"] = {key: round(value + error.duration, 2) for key, value in result["timing"].items()}
             return result
 
-    async def _run(self, prompt, reply_schema, tools, *, response_schema=None) -> dict:
+    async def _run(self, prompt, reply_schema):
         if self.transport == CodexTransport.EXEC:
-            return await self._run_cli(prompt, reply_schema, tools, response_schema=response_schema)
-        started = perf_counter()
+            return await self._run_cli(prompt, reply_schema)
         try:
             async with self._server_lock:
                 if self._server is None or self._server.closed:
@@ -156,15 +156,13 @@ class CodexAdapter:
                                           "--disable", "hooks"), self._environment,
                     )
                 server = self._server
-            final, usage = await server.run(prompt, reply_schema, model=self.model, effort=CODEX_REASONING_EFFORT)
+            return await server.run(prompt, reply_schema, model=self.model, effort=CODEX_REASONING_EFFORT)
         except OSError:
             raise LLMError(503, "CODEX_CLI_UNAVAILABLE", "Could not start the configured Codex executable.") from None
         except AppServerError as error:
             raise _cli_failure(str(error)) from None
-        return self._decision(final, usage, tools, round((perf_counter() - started) * 1000, 2), response_schema=response_schema)
 
-    async def _run_cli(self, prompt, reply_schema, tools, *, response_schema=None) -> dict:
-        started = perf_counter()
+    async def _run_cli(self, prompt, reply_schema):
         with tempfile.TemporaryDirectory(prefix="ai-coder-codex-") as directory:
             schema = Path(directory) / "reply-schema.json"
             schema.write_text(json.dumps(reply_schema), encoding="utf-8")
@@ -181,7 +179,7 @@ class CodexAdapter:
                 status, stdout, stderr = await self._process(args, cwd=directory, prompt=prompt.encode())
             except OSError as error:
                 raise LLMError(503, "CODEX_CLI_UNAVAILABLE", "Could not start the configured Codex executable.") from error
-        return self._reply(status, stdout, stderr, tools, round((perf_counter() - started) * 1000, 2), response_schema=response_schema)
+        return self._cli_output(status, stdout, stderr)
 
     @staticmethod
     def _environment(cwd):
@@ -213,7 +211,8 @@ class CodexAdapter:
         finally:
             await stop_process(process)
 
-    def _reply(self, status, stdout, stderr, tools, duration, *, response_schema=None):
+    @staticmethod
+    def _cli_output(status, stdout, stderr):
         """Validate the final event and enforce the turn's native tool boundary."""
         events = []
         for line in stdout.splitlines():
@@ -236,8 +235,7 @@ class CodexAdapter:
         final = next((item.get("text") for item in reversed(completed) if item.get("type") == "agent_message"), None)
         usage = next((event.get("usage") for event in reversed(events)
                       if event.get("type") == "turn.completed"), None)
-        usage = usage if isinstance(usage, dict) else {}
-        return self._decision(final, usage, tools, duration, response_schema=response_schema)
+        return final, usage if isinstance(usage, dict) else {}
 
     def _decision(self, final, usage, tools, duration, *, response_schema=None):
         input_tokens = usage.get("input_tokens")
@@ -246,11 +244,12 @@ class CodexAdapter:
                  "totalTokens": input_tokens + output_tokens
                  if isinstance(input_tokens, int) and isinstance(output_tokens, int) else None}
         try:
-            content, calls = _parse_reply(final, tools, response_schema=response_schema)
-        except InvalidReply as error:
+            content, calls = parse_tool_reply(final, tools, response_schema=response_schema)
+        except InvalidToolReply as invalid:
+            error = InvalidReply(str(invalid), retryable=invalid.retryable)
             error.usage = usage
             error.duration = duration
-            raise
+            raise error from None
         return {
             "message": {"role": "assistant", "content": content},
             "toolCalls": calls,
@@ -260,46 +259,6 @@ class CodexAdapter:
             "timing": {"providerMs": duration, "adapterMs": duration},
             "usage": usage,
         }
-
-
-def _parse_reply(final, tools, *, response_schema=None):
-    try:
-        reply = json.loads(final)
-    except json.JSONDecodeError as error:
-        raise InvalidReply(f"Invalid JSON at line {error.lineno}, column {error.colno}.") from None
-    except (TypeError, RecursionError):
-        raise InvalidReply("The turn has no readable final response.") from None
-    if not isinstance(reply, dict) or "content" not in reply or not isinstance(reply.get("tool_calls"), list):
-        raise InvalidReply("Expected content and a list of tool calls.")
-    content, requests = reply["content"], reply["tool_calls"]
-    if response_schema is not None:
-        if requests and content is None:
-            content = ""
-        elif not requests and isinstance(content, dict):
-            content = json.dumps(normalize_structured_content(content, response_schema), ensure_ascii=False)
-        else:
-            raise InvalidReply("Expected either a final content object or tool calls.")
-    elif not isinstance(content, str):
-        raise InvalidReply("Expected text content.")
-    if len(requests) > MAX_REPLY_TOOL_CALLS:
-        raise InvalidReply(f"The reply requested more than {MAX_REPLY_TOOL_CALLS} tool calls.")
-    if not content.strip() and not requests:
-        raise InvalidReply("The reply contained neither text nor tool calls.")
-
-    offered = {tool["name"]: tool for tool in tools}
-    calls = []
-    for position, request in enumerate(requests, start=1):
-        try:
-            if not isinstance(request, dict) or not isinstance(request.get("name"), str):
-                raise ValueError("Tool call must have a name and an arguments object.")
-            name = request["name"]
-            if name not in offered:
-                raise InvalidReply(f"Tool call {position}: The reply requested an unavailable tool.", retryable=False)
-            arguments = validated_tool_arguments(offered[name], request.get("arguments"))
-        except ValueError as error:
-            raise InvalidReply(f"Tool call {position}: {error}") from None
-        calls.append({"name": name, "args": arguments, "id": uuid4().hex})
-    return content, calls
 
 
 def _cli_failure(text: str) -> LLMError:

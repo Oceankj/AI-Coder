@@ -33,8 +33,7 @@ def reply(content=None, *, tool=None, arguments=None):
 
 def structured_reply(content):
     arguments = json.loads(content)
-    name = "Plan" if "features" in arguments else "FileContent"
-    return reply(tool=name, arguments=arguments)
+    return reply(content if "features" in arguments else json.dumps({"content": arguments, "requests": []}))
 
 
 @pytest.mark.parametrize("stage,node", [("Tester author.", "tests"), ("Coder.", "code")])
@@ -99,7 +98,7 @@ def test_rate_limit_resumes_exact_step_after_restart(settings, monkeypatch, stag
     (httpx.Response(429, json={"error": {"message": "quota"}}), "GROQ_RATE_LIMIT"),
     (httpx.ReadTimeout("fixture timeout"), "GROQ_TIMEOUT"),
 ])
-def test_workspace_chat_runs_red_green_via_groq(settings, monkeypatch, post_write_error, expected_code):
+def test_workspace_chat_runs_red_green_via_groq(settings, monkeypatch, browser_test_install, post_write_error, expected_code):
     source = "const test = require('node:test');\nconst assert = require('node:assert/strict');\ntest('adds', () => assert.equal(require('./add.cjs').add(1,2), 3));"
     transport = AsyncMock(side_effect=[
         reply(tool="startRun", arguments={"description": "Build an adder", "requirements": []}),
@@ -133,7 +132,7 @@ def test_workspace_chat_runs_red_green_via_groq(settings, monkeypatch, post_writ
         assert detail["status"] == "blocked", detail
         context = RunContext(ws, body["runId"])
         assert app.state.storage.get_run(ws, body["runId"]).continuation["file_index"] == 1
-        assert not (app.state.storage.project_dir(context) / "index.html").exists()
+        assert 'src="./app.js"' in (app.state.storage.project_dir(context) / "index.html").read_text()
         client.portal.call(app.state.runs.resume, context, "Retry the remaining file.")
         client.portal.call(app.state.scheduler.wait_idle)
         detail = client.get(base).json()
@@ -156,6 +155,14 @@ def test_workspace_chat_runs_red_green_via_groq(settings, monkeypatch, post_writ
         assert payload["reasoning_effort"] == "low"
         assert payload["max_completion_tokens"] == 4096
         assert payload["messages"][0]["role"] == "system"
+        instructions = task_instructions(payload["messages"][1]["content"])
+        if instructions.startswith(("Planner.", "Tester author.", "Coder.")):
+            format = payload["response_format"]
+            assert format["type"] == "json_schema"
+            assert format["json_schema"]["strict"] is True
+            expected = {"spec", "features", "browserApp"} if instructions.startswith("Planner.") else {"content", "requests"}
+            assert format["json_schema"]["schema"]["properties"].keys() == expected
+            assert "tools" not in payload
         for definition in payload.get("tools", []):
             assert definition["type"] == "function" and "parameters" in definition["function"]
     records = [json.loads(row) for row in settings.llm_record_path.read_text().splitlines()]
@@ -209,13 +216,13 @@ def test_groq_model_setting_drives_chat_and_rejects_unknown_models(settings, mon
         assert client.get("/api/chat/config?provider=gemini").json()["model"] == settings.gemini_model
 
 
-def test_tester_repeated_read_errors_stop_before_quota_is_drained(settings, monkeypatch):
+def test_tester_repeated_read_errors_stop_before_quota_is_drained(settings, monkeypatch, browser_test_install):
     transport = AsyncMock(side_effect=[
         reply(tool="startRun", arguments={"description": "Build a todo app", "requirements": []}),
         structured_reply(json.dumps({"spec": "Create index.html and todo tests.", "features": [
             planned_feature("Todo", ["Adding an item displays it."], tests=["todo.test.js"], implementation=["index.html"]),
         ]})),
-        *(reply(tool="readFile", arguments={"path": "index.html"}) for _ in range(3)),
+        *(reply(json.dumps({"content": None, "requests": [{"name": "readFile", "arguments": {"path": "index.html"}}]})) for _ in range(3)),
     ])
     monkeypatch.setattr(httpx.AsyncClient, "post", transport)
     app = create_app(replace(settings, groq_api_key="fixture", groq_model="openai/gpt-oss-20b"))
@@ -232,9 +239,12 @@ def test_tester_repeated_read_errors_stop_before_quota_is_drained(settings, monk
         assert "Tool calls failed 3 times" in run["error"]
         assert run["checks"]["tests"] == "not_run"
         assert transport.await_count == 5
+    retry_payload = transport.await_args_list[3].kwargs["json"]
+    assert "tools" not in retry_payload
+    assert json.loads(retry_payload["messages"][-1]["content"])["tool_result"]["name"] == "readFile"
 
 
-def test_groq_rate_limit_before_any_test_file_keeps_run_resumable(settings, monkeypatch):
+def test_groq_rate_limit_before_any_test_file_keeps_run_resumable(settings, monkeypatch, browser_test_install):
     transport = AsyncMock(side_effect=[
         reply(tool="startRun", arguments={"description": "Build a todo app", "requirements": []}),
         structured_reply(json.dumps({"spec": "Create a todo app.", "features": [
@@ -321,3 +331,29 @@ def test_tool_call_format_retry_is_counted(settings, monkeypatch):
     assert transport.await_args_list[1].kwargs["json"]["temperature"] == 0.1
     completed = json.loads(settings.llm_record_path.read_text().splitlines()[-1])
     assert completed["apiCalls"] == 2
+
+
+def test_native_schema_rejection_retries_once_with_final_schema(monkeypatch):
+    from ai_coder.agents.tools import FileContent
+    from ai_coder.llm.groq import GroqAdapter
+    import asyncio
+
+    rejected = httpx.Response(400, json={"error": {
+        "code": "json_validate_failed", "failed_generation": "private model output",
+    }})
+    transport = AsyncMock(side_effect=[rejected, reply(json.dumps({"content": "export const ready = true;"}))])
+    monkeypatch.setattr(httpx.AsyncClient, "post", transport)
+    adapter = GroqAdapter(api_key="fixture", model="openai/gpt-oss-120b", timeout_seconds=5)
+    tools = [{"name": "readFile", "description": "Read a file", "parameters": {
+        "type": "object", "properties": {"path": {"type": "string"}}, "required": ["path"],
+    }}]
+    result = asyncio.run(adapter.complete(
+        [{"role": "user", "content": "Write one file"}], system_instruction="Author",
+        tools=tools, response_schema=FileContent.model_json_schema(),
+    ))
+    first, second = [call.kwargs["json"] for call in transport.await_args_list]
+    assert first["response_format"]["json_schema"]["schema"]["properties"].keys() == {"content", "requests"}
+    assert second["response_format"]["json_schema"]["schema"]["properties"].keys() == {"content"}
+    assert all("tools" not in payload for payload in (first, second))
+    assert result["usage"]["apiCalls"] == 2
+    assert FileContent.model_validate_json(result["message"]["content"]).content.startswith("export")

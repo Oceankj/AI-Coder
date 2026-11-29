@@ -109,10 +109,16 @@ Generated projects use native HTML, CSS and JavaScript. Red and Green always run
 permissions within the workspace. Package scripts do not select the runner.
 Convert existing Jest tests to `node:test` before relying on the new workflow.
 
-The default workflow has no npm setup step. If Tester or Coder requests a
-necessary package, or Node reports a missing npm import, the run pauses. Reply
+When Planner identifies a browser app without an existing root `index.html`,
+the workflow creates the missing `index.html`, `styles.css`, and `app.js`
+before test authoring. The default page loads `app.js` as an ES module.
+
+The workflow provisions a pinned `jsdom` development dependency before tests
+for plans with an HTML target or workspaces with an existing root `index.html`.
+Browser code uses native APIs. If Tester or Coder requests a necessary
+extra package, or Node reports a missing extra npm import, the run pauses. Reply
 in workspace chat with `approve <package>@<version>` (for example,
-`approve jsdom@26.1.0`) or `decline <package>`. The backend checks the actual
+`approve csv-parse@6.1.0`) or `decline <package>`. The backend checks the actual
 user reply before installing. Installation is workspace-local with lifecycle
 scripts disabled. Approvals are kept in the workspace's `approved-packages.json`
 outside the generated project. The workflow packages the project after every feature passes verification.
@@ -149,15 +155,16 @@ Chat uses that same runtime without a run context or storage. `api/chat.py`
 composes `Coordinator` with the selected provider, request ID and `RunService`;
 `agents/coordinator.py` owns only chat behavior and tools. A chat-selected run
 scopes commands but does not receive the chat's usage. Outcome summaries live
-in `TDDRun.summarize_result`, alongside run completion. The HTTP contract is unchanged.
+in `TDDRun.summarize_completion`, alongside run completion.
 See the [code reading guide](../docs/langgraph-code-guide.md).
 
 LangChain handles tool calls. Workspace chat can start a run, read progress or resume a blocked run after clarification. LangGraph schedules Planner, Tester, Coder and the deterministic Node runner. Each agent request contributes its normalized usage to the run total. The Coordinator records a final report. See the [workflow and verification commands](../docs/coordinator-tdd.md).
 
 A Codex call can request one correction after a malformed or empty reply.
 The Coder task includes a bounded list of project paths and selected source
-and test files alongside the recorded failure. The Coder can request additional
-files and submit multiple related writes through its normal tools.
+and test files alongside the recorded failure. The Coder can use `readFile`
+for additional context. It returns `FileContent` for a single target or `FileBatch`
+for coordinated targets. The workflow writes validated content to the planned paths.
 Chat history comes from the client. Missing provider token usage remains null in call records.
 
 The [chat API contract](../docs/interfaces.md#text-chat) documents payloads.

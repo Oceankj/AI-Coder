@@ -242,14 +242,14 @@ def test_codex_rejects_internal_tool_use(tool):
     adapter = CodexAdapter(executable="codex", model="gpt-5.6-luna", timeout_seconds=10, transport=CodexTransport.EXEC)
     event = {"type": "item.completed", "item": {"type": tool}}
     with pytest.raises(LLMError, match="outside AI Coder"):
-        adapter._reply(0, event_stream({"content": "done", "tool_calls": []}, extra=event), b"", [], 12)
+        adapter._cli_output(0, event_stream({"content": "done", "tool_calls": []}, extra=event), b"")
 
 
 def test_codex_maps_the_account_limit_without_raw_output():
     """Map the CLI message to a resumable provider failure."""
     adapter = CodexAdapter(executable="codex", model="gpt-5.6-luna", timeout_seconds=10, transport=CodexTransport.EXEC)
     with pytest.raises(LLMError) as error:
-        adapter._reply(1, b"", b"usage limit reached; internal diagnostic", [], 12)
+        adapter._cli_output(1, b"", b"usage limit reached; internal diagnostic")
     assert error.value.code == "CODEX_RATE_LIMIT"
     assert "internal diagnostic" not in str(error.value)
 
@@ -260,10 +260,12 @@ def test_codex_chat_configuration_and_shared_gateway(monkeypatch, tmp_path):
     async def login_configured(self):
         return True
 
-    async def run(self, prompt, schema, tools):
+    async def run(self, prompt, schema):
         assert "You are the AI Coder Coordinator" in prompt
         assert "Current request" in prompt
-        return self._reply(0, event_stream({"content": "hello from Luna", "tool_calls": []}), b"", tools, 12)
+        return json.dumps({"content": "hello from Luna", "tool_calls": []}), {
+            "input_tokens": 100, "output_tokens": 10,
+        }
 
     monkeypatch.setattr(CodexAdapter, "login_configured", login_configured)
     monkeypatch.setattr(CodexAdapter, "_run", run)
@@ -304,7 +306,7 @@ def test_codex_native_role_output_and_tool_use_share_the_gateway(settings, monke
     gateway = app.state.llm
     adapter = gateway._adapters[Provider.CODEX]
     tool_turn = {"content": None, "tool_calls": [{"name": "readFile", "arguments": {"path": "old.test.js"}}]}
-    final_turn = {"tool_calls": [], "content": {"spec": "Addition", "features": [{
+    final_turn = {"tool_calls": [], "content": {"spec": "Addition", "browserApp": False, "features": [{
         "title": "Add", "criteria": ["Adds integers"], "testFiles": ["add.test.js"],
         "implementationFiles": ["add.cjs"], "relatedFiles": None, "implementTogether": None,
     }]}}

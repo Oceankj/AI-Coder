@@ -25,8 +25,17 @@ flowchart TD
 The chat can clarify a request before a workspace is selected. Starting a run binds it to a workspace. If a run needs requirement clarification, the Coordinator attaches the user's answer to that run ID and the Planner revises the affected feature. Provider interruptions instead retain the input and name of the interrupted step in `run.json` (`continuation.resume_node`). Retrying that run, including after restarting the backend or selecting another model of the same provider, starts at that node without repeating planning, environment setup, or completed features. Older continuations without a node name retain the previous planning-based behavior. Node checkpoints preserve the prior execution and diagnosis; they do not preserve an in-flight agent's model conversation. Authoring checkpoints retain the pending file or coordinated group and use current workspace contents when resumed.
 
 Generated projects use native HTML, CSS and JavaScript with a fixed,
-read-only `node:test` runner. The backend packages the project once all
-features pass verification.
+read-only `node:test` runner. When Planner identifies a browser app and the
+workspace has no root `index.html`, the workflow creates the missing
+`index.html`, `styles.css`, and `app.js` before Tester runs. The default page
+loads `app.js` as an ES module and provides an `#app` mount element. A workspace
+with an entry page uses its existing files. For browser projects the backend provisions
+`jsdom` as a development dependency before verification or test authorship.
+The Tester receives the available package in `testPackages`. When Red fails
+because the starter entry still needs the planned implementation, the workflow
+can send the first implementation task to Coder. Real browser
+checks still cover rendering and actual downloads. The backend packages
+the project once all features pass verification.
 
 Tester or Coder can call `requestPackage` for an essential extra npm dependency.
 The runner can also detect missing bare npm imports. Either path blocks the
@@ -89,3 +98,13 @@ Each run stores role handoffs in `tasks.json`, Node executions in `checks.json`,
 Planner assigns target and related paths. The workflow sends bounded file contents to Tester and Coder and writes their validated responses using role-scoped permissions. Both roles can use `readFile` for missing context. Each agent invocation has a model-call, tool-call, and consecutive-tool-error limit in `agents/runtime.py`; graph repairs have a separate limit. LangGraph publishes tasks and records submissions through the existing storage service. Both verification phases call the same execution service as the MCP `runChecks` tool.
 
 Run `backend/e2e/run.sh chat-run` for the Chrome walkthrough, or run `.venv/bin/python -m pytest tests/test_tdd_workflow.py` from `backend/` for the chat API, clarification/resume, repair and ZIP checks. Both tests substitute deterministic Gemini responses and execute the real graph, role-scoped file writes and Node tests.
+
+## Offline Mixer starter
+
+For a focused Mixer run, copy the contents of
+[`backend/e2e/fixtures/mixer/`](../backend/e2e/fixtures/mixer) into a new,
+empty workspace's `project/` directory before starting the workflow. Submit
+the [Mixer brief](../backend/e2e/mixer-request.md) as the development request.
+The seeded HTML links the local stylesheet and scripts. The catalog and its
+test guarantee the four-track Relaxing Pop + Jazz example. Groq or the selected
+provider generates the app behavior and its tests using the regular workflow.

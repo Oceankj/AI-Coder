@@ -2,7 +2,7 @@
 # Student ID: 85768427
 """Implement one feature against the spec, black-box tests and recorded failure."""
 
-from ai_coder.agents.tools import FileBatch, FileContent, request_package
+from ai_coder.agents.tools import FileBatch, FileContent, package_request_tool
 from ai_coder.models import AgentRole
 
 
@@ -30,7 +30,9 @@ class Coder:
             "Preserve existing features and implement all relevant acceptance criteria. "
             "For web apps provide working HTML and bindings in the designated files. "
             "Keep the module format compatible, and leave test and dependency files to their owners. "
-            "Use requestPackage for an essential extra npm dependency. " + output_instruction,
-            stage="Coder", tools=[request_package], use_file_tools=True, schema=FileBatch if multiple else FileContent,
+            "Packages in testPackages are for Node tests. Use requestPackage for an essential extra npm dependency. "
+            + output_instruction,
+            stage="Coder", tools=[package_request_tool(task.get("testPackages", {}))],
+            use_file_tools=True, schema=FileBatch if multiple else FileContent,
             apply_output=apply_output, task_record=task_record,
         )

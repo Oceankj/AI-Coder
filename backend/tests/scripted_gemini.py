@@ -21,20 +21,21 @@ def fixture_prompt(*, contents, config, **_):
 
 
 def structured_gemini(provider):
-    """Translate fixture task values to the tool calls offered by LangChain."""
+    """Serialize scripted role outputs in the native Gemini response format."""
     def generate(**kwargs):
         response = provider(**kwargs)
-        tools = kwargs["config"].tools or []
-        output_tool = next((tool.name for group in tools for tool in group.function_declarations
-                            if tool.name in {"Plan", "Assessment", "FileContent", "FileBatch"}), None)
-        if output_tool is not None:
+        schema = kwargs["config"].response_json_schema or {}
+        if "requests" in schema.get("properties", {}):
             content = response.candidates[0].content
-            if content.parts[0].text:
+            part = content.parts[0]
+            if call := part.function_call:
+                result = {"content": None, "requests": [{"name": call.name, "arguments": call.args}]}
+            else:
                 try:
-                    arguments = json.loads(content.parts[0].text)
-                except ValueError:
+                    result = {"content": json.loads(part.text), "requests": []}
+                except (TypeError, ValueError):
                     return response
-                content.parts = [ScriptedGemini.tool(output_tool, arguments)]
+            content.parts = [types.Part(text=json.dumps(result))]
         return response
     return generate
 
@@ -113,7 +114,7 @@ class ScriptedGemini:
             part = types.Part(text=json.dumps({"content": f"exports.add = (a, b) => {expression};\n"}))
         else:
             raise AssertionError(prompt[:100])
-        if part.function_call:
+        if part.function_call and config.tools:
             assert part.function_call.name in [t.name for t in config.tools[0].function_declarations]
         return types.GenerateContentResponse(
             candidates=[types.Candidate(content=types.Content(role="model", parts=[part]))]

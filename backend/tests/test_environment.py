@@ -9,6 +9,7 @@ from pathlib import Path
 import pytest
 
 from ai_coder.workspaces.environment import (
+    BROWSER_TEST_PACKAGES,
     PackageInstallError,
     missing_npm_package, install_approved_packages, package_reply,
 )
@@ -18,6 +19,24 @@ def test_missing_package_classification():
     assert missing_npm_package("Error: Cannot find module './add.cjs'") is None
     assert missing_npm_package("Error: Cannot find package 'jsdom' imported from test.js") == "jsdom"
     assert missing_npm_package("Error: Cannot find module '@scope/dom'") == "@scope/dom"
+
+
+def test_browser_test_package_uses_dev_dependencies(tmp_path, monkeypatch):
+    async def npm(*_args, **_kwargs):
+        pipe = asyncio.StreamReader()
+        pipe.feed_eof()
+
+        async def wait():
+            return 0
+
+        from types import SimpleNamespace
+        return SimpleNamespace(stdout=pipe, wait=wait, returncode=0)
+
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", npm)
+    asyncio.run(install_approved_packages(tmp_path, {"extra": "1.2.3"}, test_packages=BROWSER_TEST_PACKAGES))
+    manifest = json.loads((tmp_path / "package.json").read_text())
+    assert manifest["dependencies"] == {"extra": "1.2.3"}
+    assert manifest["devDependencies"] == BROWSER_TEST_PACKAGES
 
 
 def test_approval_requires_the_requested_name_and_a_pinned_version():

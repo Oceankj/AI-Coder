@@ -20,6 +20,7 @@ from ai_coder.mcp.tools.files import FileTools
 from ai_coder.mcp.tools.scope import ToolScope
 from ai_coder.orchestration.tdd import MAX_FILE_CONTEXT_CHARS, TDDRun, WorkflowBlock
 from ai_coder.storage.repository import FileStorage
+from ai_coder.workspaces.environment import BROWSER_TEST_PACKAGES
 
 
 @pytest.fixture
@@ -101,11 +102,16 @@ def test_coder_receives_tests_through_gateway_and_keeps_repair_records(settings,
         if task_prompt.startswith(("Tester author.", "Tester diagnosis")):
             config = kwargs["config"]
             task = json.loads(kwargs["contents"][0].parts[0].text)
-            assert config.system_instruction == RoleTester.SYSTEM_PROMPT
+            assert config.system_instruction.startswith(RoleTester.SYSTEM_PROMPT)
             diagnosing = task_prompt.startswith("Tester diagnosis")
-            names = {tool.name for group in config.tools for tool in group.function_declarations}
-            assert ("readFile" in names) != diagnosing
-            assert {"Assessment" if diagnosing else "FileContent"} <= names
+            assert config.tools is None
+            assert config.response_mime_type == "application/json"
+            properties = config.response_json_schema["properties"]
+            if diagnosing:
+                assert {"decision", "reason"} == properties.keys()
+            else:
+                assert {"content", "requests"} == properties.keys()
+                assert "readFile" in config.system_instruction
             assert "outputFormat" not in task
             if diagnosing:
                 assert task["test"]["path"] == task["execution"]["testFile"]
@@ -121,9 +127,8 @@ def test_coder_receives_tests_through_gateway_and_keeps_repair_records(settings,
                 assert payload["assessment"]["reason"]
                 assert not {"taskFeature", "environment", "existingTestFiles"} & payload.keys()
                 assert payload["target"]["path"] == "add.cjs"
-                assert all(
-                    tool.name != "writeFile" for tool in kwargs["config"].tools[0].function_declarations
-                )
+                assert kwargs["config"].tools is None
+                assert "writeFile" not in kwargs["config"].system_instruction
                 inputs.append(payload)
         return provider(**kwargs)
 
@@ -149,7 +154,7 @@ def test_coder_receives_tests_through_gateway_and_keeps_repair_records(settings,
         assert inputs[-1]["execution"]["outcome"] == "failed"
 
 
-def test_coordinated_targets_share_one_model_call(settings, monkeypatch):
+def test_coordinated_targets_share_one_model_call(settings, monkeypatch, browser_test_install):
     provider = ScriptedGemini()
     provider.spec["features"] = [
         planned_feature(implementation=["add.cjs", "index.html"], together=True)
@@ -157,11 +162,18 @@ def test_coordinated_targets_share_one_model_call(settings, monkeypatch):
     payloads = []
 
     def generate(**kwargs):
-        if fixture_prompt(**kwargs).startswith("Coder."):
+        prompt = fixture_prompt(**kwargs)
+        if prompt.startswith("Tester author."):
+            browser_test_install.assert_awaited_once()
+            task = json.loads(kwargs["contents"][0].parts[0].text)
+            assert task["testPackages"] == BROWSER_TEST_PACKAGES
+            assert task["browserStarter"]["mount"] == "#app"
+        if prompt.startswith("Coder."):
             task = json.loads(kwargs["contents"][0].parts[0].text)
             payloads.append(task)
             assert [target["path"] for target in task["targets"]] == ["add.cjs", "index.html"]
-            assert all(target["content"] is None for target in task["targets"])
+            assert task["targets"][0]["content"] is None
+            assert 'src="./app.js"' in task["targets"][1]["content"]
             assert "assert.equal" in task["tests"][0]["content"]
             reply = provider(**kwargs)
             reply.candidates[0].content.parts[0].text = json.dumps({"files": [
@@ -181,7 +193,91 @@ def test_coordinated_targets_share_one_model_call(settings, monkeypatch):
         context = RunContext(workspace.id, run.id)
         result = storage.get_run(workspace.id, run.id)
         assert result.status == "completed", result.error
+        browser_test_install.assert_awaited_once_with(
+            storage.project_dir(context), {}, test_packages=BROWSER_TEST_PACKAGES,
+            timeout_seconds=settings.setup_timeout_seconds,
+        )
+        assert storage.approved_packages(context) == {}
         assert len(payloads) == 1
         assert (storage.project_dir(context) / "index.html").read_text() == "<title>Addition</title>"
         tasks = [task for task in storage.list_tasks(context) if task.role == AgentRole.CODER]
         assert tasks[0].result.artifact_paths == ["add.cjs", "index.html"]
+
+
+@pytest.mark.parametrize("scenario", ["new_browser", "existing_browser", "missing_entry", "module"])
+def test_browser_starter_follows_the_plan_and_preserves_workspace_files(
+    settings, monkeypatch, browser_test_install, scenario,
+):
+    browser = scenario != "module"
+    provider = ScriptedGemini()
+    provider.spec = {
+        "browserApp": browser,
+        "spec": "Export add(a,b) from the planned JavaScript file.",
+        "features": [planned_feature(implementation=["app.js" if scenario == "new_browser" else "add.cjs"])],
+    }
+    tester_inputs = []
+    coder_inputs = []
+    expected_html = "<main id='existing'>Existing project</main>"
+
+    def generate(**kwargs):
+        prompt = fixture_prompt(**kwargs)
+        task = json.loads(kwargs["contents"][0].parts[0].text)
+        response = provider(**kwargs)
+        part = response.candidates[0].content.parts[0]
+        if prompt.startswith("Tester author."):
+            tester_inputs.append(task)
+            if scenario == "new_browser":
+                part.text = json.dumps({"content":
+                    "const test = require('node:test'); const assert = require('node:assert/strict');\n"
+                    "test('adds', async () => assert.equal((await import('./app.js')).add(1, 2), 3));"
+                })
+        elif prompt.startswith("Tester diagnosis (Red)") and scenario == "new_browser":
+            part.text = json.dumps({"decision": "implementation_defect", "reason": "The starter lacks add."})
+        elif prompt.startswith("Coder."):
+            coder_inputs.append(task)
+            source = ("export const add = (a, b) => a + b;" if scenario == "new_browser"
+                      else "exports.add = (a, b) => a + b;")
+            part.text = json.dumps({"content": source})
+        return response
+
+    monkeypatch.setattr(AsyncModels, "generate_content", AsyncMock(side_effect=structured_gemini(generate)))
+    app = create_app(replace(settings, gemini_api_key="fixture", max_repairs=0))
+    with TestClient(app) as client:
+        storage = app.state.storage
+        ws = storage.create_workspace("Browser starter")
+        project = storage.workspace_dir(ws.id) / "project"
+        if scenario == "existing_browser":
+            (project / "index.html").write_text(expected_html)
+        if scenario == "new_browser":
+            (project / "styles.css").write_text("body { margin: 0; }")
+        run = client.portal.call(app.state.runs.start, ws.id, "Build the project", [])
+        client.portal.call(app.state.scheduler.wait_idle)
+        context = RunContext(ws.id, run.id)
+        result = storage.get_run(ws.id, run.id)
+        if scenario == "missing_entry":
+            assert result.status == "blocked" and "Plan app.js or index.html" in result.error
+            assert not tester_inputs and not list(project.iterdir())
+            browser_test_install.assert_not_awaited()
+            return
+
+        assert result.status == "completed", result.error
+        starter_events = [event for event in storage.list_events(context) if event.type == "starter_created"]
+        if scenario == "new_browser":
+            assert list(tester_inputs[0]["browserStarter"]["files"]) == ["styles.css", "app.js", "index.html"]
+            assert tester_inputs[0]["testPackages"] == BROWSER_TEST_PACKAGES
+            assert 'src="./app.js"' in (project / "index.html").read_text()
+            assert (project / "styles.css").read_text() == "body { margin: 0; }"
+            assert any(file["path"] == "index.html" for file in coder_inputs[0]["relatedFiles"])
+            assert len(starter_events) == 1
+            assert result.repair_count == 0
+            assert any(event.type == "diagnosis" and "expected_failure" in event.message
+                       for event in storage.list_events(context))
+        else:
+            assert "browserStarter" not in tester_inputs[0] and not starter_events
+            assert not (project / "styles.css").exists()
+            assert not (project / "app.js").exists()
+            if scenario == "existing_browser":
+                assert (project / "index.html").read_text() == expected_html
+            else:
+                assert not (project / "index.html").exists()
+                browser_test_install.assert_not_awaited()

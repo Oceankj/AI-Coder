@@ -1,0 +1,51 @@
+:root {
+  font-family: system-ui, sans-serif;
+  color: #25312b;
+  background: #f3f6f1;
+  line-height: 1.55;
+}
+
+body {
+  margin: 0;
+}
+
+main {
+  max-inline-size: 42rem;
+  margin-inline: auto;
+  padding: clamp(1rem, 5vw, 3rem);
+}
+
+h1, h2 {
+  line-height: 1.2;
+}
+
+form, section {
+  display: grid;
+  gap: 0.5rem;
+  margin-block: 1rem;
+  padding: 1rem;
+  border: 1px solid #9aaba0;
+  border-radius: 0.75rem;
+  background: white;
+}
+
+input, select, button {
+  box-sizing: border-box;
+  min-inline-size: 0;
+  min-block-size: 3rem;
+  padding: 0.5rem 0.75rem;
+  font: inherit;
+}
+
+button {
+  color: white;
+  background: #245441;
+  border: 1px solid #245441;
+  border-radius: 0.375rem;
+  cursor: pointer;
+}
+
+:focus-visible {
+  outline: 3px solid #7f3d1e;
+  outline-offset: 2px;
+}

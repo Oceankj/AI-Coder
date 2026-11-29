@@ -11,6 +11,7 @@ import httpx
 
 from ai_coder.config import Provider
 from ai_coder.llm.errors import LLMError
+from ai_coder.llm.structured_output import InvalidToolReply, NativeStructuredRequest
 
 MAX_RATE_LIMIT_RETRIES = 2
 MAX_INVALID_TOOL_CALL_RETRIES = 1
@@ -42,14 +43,22 @@ class GroqAdapter:
         self, messages: list[dict], *, system_instruction: str, tools: list[dict] | None = None,
         response_schema: dict | None = None,
     ) -> dict:
-        if response_schema is not None:
-            raise LLMError(400, "UNSUPPORTED_RESPONSE_SCHEMA", "Groq structured responses use tool calling.")
         if not self.configured:
             raise LLMError(409, "GROQ_KEY_REQUIRED", "Add your Groq API key to start chatting.")
         started = perf_counter()
+        original_instructions = system_instruction
+        structured = None
+        if response_schema is not None:
+            structured = NativeStructuredRequest(response_schema, tools)
+            messages = structured.messages(messages)
+            system_instruction = structured.instructions(system_instruction)
+            tools = None
         history = [{"role": "system", "content": system_instruction}]
         history.extend(_chat_message(message) for message in messages)
         payload = {"model": self.model, "messages": history}
+        if structured is not None:
+            payload["response_format"] = _response_format(response_schema, structured)
+            payload["temperature"] = 0.2
         if self.model in {"openai/gpt-oss-20b", "openai/gpt-oss-120b"}:
             # The provider's default completion cap can be consumed entirely by
             # reasoning, leaving an empty reply before the model writes a tool call.
@@ -75,6 +84,14 @@ class GroqAdapter:
                         headers={"Authorization": f"Bearer {self._api_key}"},
                         json=payload,
                     )
+                    if structured is not None and structured.tools and _error_code(response) == "json_validate_failed":
+                        # Groq may reject the nested answer. Retry once with just the final role schema.
+                        structured = NativeStructuredRequest(response_schema, None)
+                        payload = {**payload, "response_format": _response_format(response_schema, structured),
+                                   "messages": [{"role": "system", "content": original_instructions +
+                                                 "\nReturn only the final answer using the supplied JSON schema."},
+                                                *history[1:]]}
+                        continue
                     if (tools and invalid_tool_call_retries < MAX_INVALID_TOOL_CALL_RETRIES
                             and _tool_use_failed(response)):
                         payload = {**payload, "temperature": 0.1}
@@ -101,6 +118,13 @@ class GroqAdapter:
             raise LLMError(502, "GROQ_INVALID_REPLY", "Groq returned an unreadable response.", metadata=metadata) from None
         if not result["message"]["content"].strip() and not result.get("toolCalls"):
             raise LLMError(502, "GROQ_EMPTY_REPLY", "Groq returned no text or tool calls.", metadata=metadata)
+        if structured is not None:
+            if result.get("toolCalls"):
+                raise LLMError(502, "GROQ_INVALID_REPLY", "Expected native structured output.", metadata=metadata)
+            try:
+                result.update(structured.output(result["message"]["content"]))
+            except InvalidToolReply as error:
+                raise LLMError(502, "GROQ_INVALID_REPLY", str(error), metadata=metadata) from None
         result["usage"]["apiCalls"] = api_calls
         return {**result, "timing": timing}
 
@@ -113,8 +137,23 @@ def _tool_use_failed(response: httpx.Response) -> bool:
     except (ValueError, KeyError, TypeError):
         return False
     return isinstance(error, dict) and (
-        error.get("code") == "tool_use_failed" or error.get("failed_generation") is not None
+        error.get("code") == "tool_use_failed" or (not error.get("code") and error.get("failed_generation") is not None)
     )
+
+
+def _error_code(response: httpx.Response) -> str | None:
+    if response.status_code != 400:
+        return None
+    try:
+        return response.json().get("error", {}).get("code")
+    except (ValueError, AttributeError):
+        return None
+
+
+def _response_format(schema, structured):
+    return {"type": "json_schema", "json_schema": {
+        "name": schema.get("title", "role_response"), "strict": True, "schema": structured.schema,
+    }}
 
 
 def _rate_limit_delay(response: httpx.Response) -> float | None:
@@ -184,10 +223,12 @@ def _provider_error(response: httpx.Response, metadata: dict) -> LLMError:
             if match:
                 metadata[f"rateLimit{label}"] = int(match.group(1))
     if status == 400:
-        try:
-            error = response.json()["error"]
-        except (ValueError, KeyError, TypeError):
-            error = {}
+        if _error_code(response) == "json_validate_failed":
+            return LLMError(
+                502, "GROQ_SCHEMA_REJECTED",
+                "Groq could not produce a response matching the requested JSON schema.",
+                metadata={**metadata, "providerErrorType": "json_validate_failed"},
+            )
         if _tool_use_failed(response):
             return LLMError(
                 502, "GROQ_TOOL_CALL_INVALID",

@@ -7,13 +7,12 @@ import json
 from dataclasses import dataclass
 
 from langchain.agents import create_agent
-from langchain.agents.structured_output import ProviderStrategy, StructuredOutputError, ToolStrategy
+from langchain.agents.structured_output import ProviderStrategy, StructuredOutputError
 from langchain_core.messages import AIMessage
 from pydantic import BaseModel, ValidationError
 
 from ai_coder.agents.gateway_model import GatewayModel
 from ai_coder.agents.tools import bounded_tools, file_read_tool
-from ai_coder.config import Provider
 from ai_coder.llm.errors import LLMError
 from ai_coder.models import AgentRole, TaskFeature
 
@@ -164,9 +163,7 @@ class AgentRuntime:
 
             options = {}
             if schema is not None:
-                strategy = (ProviderStrategy(schema) if self.provider == Provider.CODEX
-                            else ToolStrategy(schema, handle_errors=False))
-                options["response_format"] = strategy
+                options["response_format"] = ProviderStrategy(schema, strict=True)
             try:
                 state = await invoke(
                     model, system_prompt, history, available, self.settings.agent_timeout_seconds, **options,

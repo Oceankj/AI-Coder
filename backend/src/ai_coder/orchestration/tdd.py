@@ -21,9 +21,10 @@ from ai_coder.llm.errors import LLMError
 from ai_coder.models import RUN_STOP_REQUESTED, AgentRole, TaskFeature
 from ai_coder.mcp.tools.files import MAX_FILE_BYTES, FileTools
 from ai_coder.mcp.tools.scope import ToolScope
+from ai_coder.workspaces.browser import BROWSER_STARTER_FILES, has_unimplemented_browser_entry, seed_browser_project
 from ai_coder.workspaces.checks import run_checks
 from ai_coder.workspaces.environment import (
-    PackageInstallError, PackageRequested, missing_npm_package, install_approved_packages,
+    BROWSER_TEST_PACKAGES, PackageInstallError, PackageRequested, missing_npm_package, install_approved_packages,
 )
 from ai_coder.workspaces.permissions import authorize_read, authorize_write, can_read, is_test_file
 
@@ -45,6 +46,7 @@ class State(TypedDict, total=False):
     clarification: str
     phase: Phase
     file_index: int
+    browser_starter: bool
 
 
 def needs_file_plan(features):
@@ -64,6 +66,7 @@ class TDDRun:
             context=context, storage=storage,
         )
         self.checkpoint = None
+        self.test_packages = {}
 
     def run_record(self):
         return self.storage.get_run(self.ctx.workspace_id, self.ctx.run_id)
@@ -105,6 +108,9 @@ class TDDRun:
         return {
             "spec": spec,
             "features": features,
+            "browser_starter": state.get("browser_starter", False) or (
+                plan.is_browser_app and "index.html" not in payload["existingFiles"]
+            ),
             "index": index if revising else 0,
             "assessment": {},
             "execution": {},
@@ -112,12 +118,43 @@ class TDDRun:
         }
 
     def feature_input(self, state):
-        return {
+        task = {
             "spec": state["spec"],
             "feature": state["features"][state["index"]],
         }
+        if state.get("browser_starter"):
+            task["browserStarter"] = {"files": list(BROWSER_STARTER_FILES), "mount": "#app", "module": "app.js"}
+        return task
+
+    def browser_test_packages(self, state):
+        planned_html = any(
+            path.lower().endswith(".html")
+            for feature in state.get("features", []) for path in feature.get("implementationFiles", [])
+        )
+        project = self.storage.project_dir(self.ctx)
+        if state.get("browser_starter") or planned_html or (project / "index.html").is_file():
+            return BROWSER_TEST_PACKAGES
+        return {}
+
+    async def prepare_browser_tests(self, state):
+        if not self.test_packages and (packages := self.browser_test_packages(state)):
+            approved = self.storage.approved_packages(self.ctx)
+            await install_approved_packages(
+                self.storage.project_dir(self.ctx), approved,
+                test_packages=packages, timeout_seconds=self.settings.setup_timeout_seconds,
+            )
+            self.test_packages = {name: approved.get(name, version) for name, version in packages.items()}
 
     async def write_tests(self, state):
+        if state.get("browser_starter"):
+            try:
+                created = seed_browser_project(self.storage.project_dir(self.ctx))
+            except (OSError, ValueError) as error:
+                reason = str(error) if isinstance(error, ValueError) else "Could not create browser starter files."
+                raise WorkflowBlock(reason) from error
+            if created:
+                self.storage.append_event(self.ctx, "starter_created", "Created " + ", ".join(created) + ".")
+        await self.prepare_browser_tests(state)
         feature = state["features"][state["index"]]
         paths = feature["testFiles"]
         execution = state.get("execution") or {}
@@ -127,6 +164,7 @@ class TDDRun:
         await self.generate_files(state, "tests", AgentRole.TESTER, groups, Tester(self.runtime).write_cases)
 
     async def check(self, state, phase: Phase):
+        await self.prepare_browser_tests(state)
         self.storage.update_run(self.ctx, active_role=None)
         feature = state["features"][state["index"]]
         passed_files = []
@@ -252,6 +290,13 @@ class TDDRun:
                 task,
                 phase=phase, task_record=self.task_record(state),
             )
+            if (
+                phase == "Red" and assessment.decision == Decision.IMPLEMENTATION_DEFECT
+                and state.get("browser_starter")
+                and "app.js" in state["features"][state["index"]]["implementationFiles"]
+                and has_unimplemented_browser_entry(self.storage.project_dir(self.ctx))
+            ):
+                assessment = Assessment(decision=Decision.EXPECTED_FAILURE, reason=assessment.reason)
         route, assessment = self.route_assessment(assessment, state, phase)
         # A failed test hook can be an incomplete test setup. Give the Tester
         # one chance to repair it; an ordinary requirement blocker still pauses.
@@ -300,6 +345,7 @@ class TDDRun:
         )
 
     async def implement(self, state):
+        await self.prepare_browser_tests(state)
         feature = state["features"][state["index"]]
         paths = feature["implementationFiles"]
         groups = [paths] if feature.get("implementTogether") else [[path] for path in paths]
@@ -346,12 +392,16 @@ class TDDRun:
         if role == AgentRole.CODER:
             task["tests"] = [snapshot(path) for path in feature["testFiles"]]
             related = [path for path in related if path not in feature["testFiles"]]
+            if state.get("browser_starter"):
+                related.extend(BROWSER_STARTER_FILES)
         task["relatedFiles"] = [
             snapshot(path) for path in dict.fromkeys(related)
             if path not in paths and can_read(role, path)
         ]
         if packages := self.storage.approved_packages(self.ctx):
             task["approvedPackages"] = packages
+        if self.test_packages:
+            task["testPackages"] = self.test_packages
         if execution := state.get("execution"):
             task["execution"] = {
                 key: execution[key] for key in
@@ -400,26 +450,24 @@ class TDDRun:
 
     async def finish(self, state):
         self.storage.package_run(self.ctx)
-        report = await self.summarize_result("completed", {
-            "summary": f"Completed all {len(state['features'])} planned features. All required tests passed.",
-            "request": self.run_record().input.description,
-        })
+        summary = f"Completed all {len(state['features'])} planned features. All required tests passed."
+        report = await self.summarize_completion(summary)
         self.storage.complete_run(self.ctx, report)
 
-    async def summarize_result(self, status, evidence):
-        """Summarize the recorded verdict; a reporting outage cannot change it."""
+    async def summarize_completion(self, summary):
+        """Report completion with a deterministic fallback."""
         prompt = (
-            "Coordinator report. Briefly report the recorded run outcome in the user's language. "
-            "For a blocker, state what information or action is needed. Preserve the recorded verdict."
+            "Coordinator report. Briefly report the successful completion in the user's language."
         )
+        evidence = {"status": "completed", "summary": summary, "request": self.run_record().input.description}
         try:
             response = await self.runtime.execute(
-                "coordinator", Coordinator.SYSTEM_PROMPT, {"status": status, **evidence},
+                "coordinator", Coordinator.SYSTEM_PROMPT, evidence,
                 instructions=prompt,
             )
-            return response.output.strip() or evidence["summary"]
+            return response.output.strip() or summary
         except (LLMError, AgentBudgetExceeded, TimeoutError):
-            return evidence["summary"]
+            return summary
 
     def save_checkpoint(self, name, state):
         # Save the exact substep so an interrupted call can resume without replaying work.
@@ -457,10 +505,13 @@ class TDDRun:
         # Existing continuations stored the phase in the substep name.
         if step in {"red", "red_review"}:
             phase = "Red"
-        elif step in {"green", "diagnose", "regression"}:
+        elif step in {"green", "diagnose"}:
             phase = "Green"
+        elif step == "regression":
+            phase = state.get("phase", "Green")
         else:
             phase = state["phase"]
+        state = {**state, "phase": phase}
         result = {}
         if step not in {"red_review", "diagnose"}:
             result = await self.run_step(phase.lower(), state, self.check, phase)
@@ -534,6 +585,7 @@ class TDDRun:
                 packages = {**self.storage.approved_packages(self.ctx), package: version}
                 await install_approved_packages(
                     self.storage.project_dir(self.ctx), packages,
+                    test_packages=self.browser_test_packages(initial),
                     timeout_seconds=self.settings.setup_timeout_seconds,
                 )
                 self.storage.save_approved_packages(self.ctx, packages)
@@ -557,7 +609,8 @@ class TDDRun:
                 retry_node=checkpoint["resume_node"], reason=reason,
             )
         except PackageInstallError as error:
-            await self.pause(initial, retry_node=initial["resume_node"], reason=str(error))
+            checkpoint = self.checkpoint or initial
+            await self.pause(checkpoint, retry_node=checkpoint["resume_node"], reason=str(error))
         except (WorkflowBlock, AgentExecutionError, AgentBudgetExceeded) as error:
             reason = str(error)
             checkpoint = self.checkpoint or result

@@ -26,12 +26,17 @@ class FileSnapshot(BaseModel):
     omitted: str | None = None
 
 
-@tool("requestPackage")
-async def request_package(name: str) -> str:
-    """Pause for user approval of one essential npm package by registry name."""
-    if not PACKAGE_NAME.fullmatch(name):
-        return "Supply one npm registry package name, without a version or subpath."
-    raise PackageRequested(name)
+def package_request_tool(test_packages):
+    @tool("requestPackage")
+    async def request_package(name: str) -> str:
+        """Pause for user approval of one essential extra npm package by registry name."""
+        if not PACKAGE_NAME.fullmatch(name):
+            return "Supply one npm registry package name, without a version or subpath."
+        if name in test_packages:
+            return f"{name}@{test_packages[name]} is already available for Node tests."
+        raise PackageRequested(name)
+
+    return request_package
 
 
 
