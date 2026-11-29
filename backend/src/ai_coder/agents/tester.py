@@ -39,6 +39,8 @@ class Tester:
             AgentRole.TESTER, self.SYSTEM_PROMPT, task,
             instructions="Tester author. Return the complete content of the designated black-box test file. "
             "Preserve existing cases that still match the spec. Use the supplied related tests and public interfaces. "
+            "Write new cases for the current feature's criteria only. Do not import a module "
+            "that a later feature still needs to implement. "
             "A target with null content is a new file. Generate it directly. "
             "Use readFile only if essential test context is missing or marked omitted. "
             "Register each case in this test file unconditionally. Do not guard test registration "

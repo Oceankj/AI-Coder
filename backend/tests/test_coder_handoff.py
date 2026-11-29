@@ -2,6 +2,7 @@
 # Student ID: 85768427
 """Coder receives actual tests without duplicating task-record metadata."""
 
+import asyncio
 import json
 from dataclasses import replace
 from unittest.mock import AsyncMock
@@ -20,6 +21,7 @@ from ai_coder.mcp.tools.files import FileTools
 from ai_coder.mcp.tools.scope import ToolScope
 from ai_coder.orchestration.tdd import MAX_FILE_CONTEXT_CHARS, TDDRun, WorkflowBlock
 from ai_coder.storage.repository import FileStorage
+from ai_coder.workspaces.checks import IMPORT_SCOPE_CHECK
 from ai_coder.workspaces.environment import BROWSER_TEST_PACKAGES
 
 
@@ -90,6 +92,59 @@ def test_invalid_batch_does_not_write_any_target(coder_run):
     with pytest.raises(AgentExecutionError, match="output is empty"):
         coder_run.write_outputs(files, ["add.cjs", "index.html"], output, [])
     assert not (files.scope.project_dir / "add.cjs").exists()
+
+
+@pytest.mark.parametrize(
+    ("app_source", "completed_app_feature"),
+    [(None, False), ("export {};", False), ("export function initApp() {}", False),
+     ("export function initApp() {}", True)],
+)
+def test_static_import_from_later_feature_returns_to_tester(
+    coder_run, monkeypatch, app_source, completed_app_feature,
+):
+    project = coder_run.storage.project_dir(coder_run.ctx)
+    (project / "pattern.js").write_text("export const generatePattern = () => '*';\n")
+    if app_source is not None:
+        (project / "app.js").write_text(app_source)
+    test_file = "test/pattern.test.js"
+    (project / "test").mkdir()
+    (project / test_file).write_text(
+        "import test from 'node:test';\n"
+        "import assert from 'node:assert/strict';\n"
+        "import { generatePattern } from '../pattern.js';\n"
+        "import {\n  initApp,\n} from '../app.js?test';\n"
+        "test('generate a pattern', () => assert.equal(generatePattern(1), '*'));\n"
+    )
+    state = {
+        "spec": "Implement pattern generation, then the browser UI.",
+        "index": 0,
+        "features": [
+            planned_feature("Pattern logic", tests=[test_file], implementation=["pattern.js"]),
+            planned_feature("Browser UI", tests=["test/app.test.js"], implementation=["app.js"]),
+        ],
+    }
+    if completed_app_feature:
+        state["features"].insert(0, planned_feature("Existing app", implementation=["app.js"]))
+        state["index"] = 1
+    diagnose = AsyncMock()
+    monkeypatch.setattr(RoleTester, "assess_execution", diagnose)
+    result = asyncio.run(coder_run.check(state, "Green"))
+    if completed_app_feature:
+        assert result["execution"]["outcome"] == "passed"
+        assert result["execution"]["passed"] == 1
+        return
+
+    assert result["execution"]["outcome"] == "failed"
+    assert result["execution"]["command"] == IMPORT_SCOPE_CHECK
+    assert result["execution"]["passed"] == result["execution"]["failed"] == 0
+
+    result = asyncio.run(coder_run.assess({**state, **result}, "Green"))
+
+    assert result["route"] == "tests"
+    assert result["assessment"]["decision"] == "test_invalid"
+    assert f"{test_file} imports app.js, which is assigned to a later feature" in result["assessment"]["reason"]
+    assert coder_run.run_record().repair_count == 1
+    diagnose.assert_not_awaited()
 
 
 def test_coder_receives_tests_through_gateway_and_keeps_repair_records(settings, monkeypatch):

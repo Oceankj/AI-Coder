@@ -6,10 +6,11 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import os
 import re
 import shlex
-from collections.abc import Sequence
+from collections.abc import Collection, Sequence
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -28,12 +29,58 @@ MAX_OUTPUT_CHARS = 20_000
 SUITE_ARGS = ["--test", "--test-isolation=none", "--test-reporter=tap", f"**/*{TEST_FILE_SUFFIX}"]
 
 
+IMPORT_SCOPE_CHECK = "Static test import check"
+_FIND_UNAVAILABLE_IMPORT = r"""
+const { readFileSync } = require('node:fs');
+const { SourceTextModule } = require('node:vm');
+const { fileURLToPath, pathToFileURL } = require('node:url');
+const [testFile, unavailableFiles] = process.argv.slice(1);
+const unavailable = new Set(JSON.parse(unavailableFiles));
+const source = readFileSync(testFile, 'utf8');
+let parsed;
+try {
+    parsed = new SourceTextModule(source);
+} catch (error) {
+    // The normal runner reports invalid JavaScript and supports CommonJS.
+    if (error instanceof SyntaxError) process.exit(0);
+    throw error;
+}
+const imports = parsed.moduleRequests?.map(request => request.specifier) ?? parsed.dependencySpecifiers;
+for (const specifier of imports) {
+    if (!/^(?:\.\.?\/|\/|file:)/.test(specifier)) continue;
+    let path;
+    try {
+        path = fileURLToPath(new URL(specifier, pathToFileURL(testFile)));
+    } catch {
+        continue;
+    }
+    if (unavailable.has(path)) {
+        console.log(JSON.stringify(path));
+        break;
+    }
+}
+"""
+
+
+async def _unavailable_test_import(project: Path, test_file: str, unavailable: Collection[str]) -> str | None:
+    """Parse static ESM imports without linking or executing workspace code."""
+    targets = {str(project / path): path for path in unavailable}
+    code, _, output = await _run_command(project, [
+        "--experimental-vm-modules", "--no-warnings", "--eval", _FIND_UNAVAILABLE_IMPORT,
+        "--", test_file, json.dumps(list(targets)),
+    ], timeout_seconds=10)
+    if code == 0 and output:
+        return targets[json.loads(output)]
+    return None
+
+
 async def run_checks(
     storage: FileStorage,
     context: RunContext,
     *,
     test_file: str | None = None,
     implementation_files: Sequence[str] = (),
+    unavailable_imports: Collection[str] = (),
     timeout_seconds: float = DEFAULT_TIMEOUT_SECONDS,
 ) -> CheckExecution:
     """Run one existing workspace test file, or the project suite when omitted."""
@@ -46,6 +93,15 @@ async def run_checks(
     args = SUITE_ARGS if test_file is None else ["--test-reporter=tap", f"./{test_file}"]
     project = storage.project_dir(context).resolve()
     started_at = _now()
+    if test_file and unavailable_imports:
+        target = await _unavailable_test_import(project, test_file, unavailable_imports)
+        if target:
+            return storage.append_check_execution(
+                context, command=IMPORT_SCOPE_CHECK, test_file=test_file,
+                exit_code=0, timed_out=False, passed=0, failed=0, started_at=started_at,
+                log=f"{test_file} imports {target}, which is assigned to a later feature. "
+                    "Keep this test focused on the current feature and its available dependencies.",
+            )
     exit_code, timed_out, output = await _run_command(project, args, timeout_seconds)
     if exit_code not in (0, None) and "SyntaxError" in output:
         if test_file is not None:

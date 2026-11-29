@@ -10,6 +10,7 @@ from google import genai
 from google.genai import errors, types
 
 from ai_coder.config import Provider
+from ai_coder.llm.adapter import ResponseCapture
 from ai_coder.llm.errors import LLMError
 from ai_coder.llm.structured_output import InvalidToolReply, NativeStructuredRequest
 
@@ -37,9 +38,10 @@ class GeminiAdapter:
 
     async def complete(
         self, messages: list[dict], *, system_instruction: str, tools: list[dict] | None = None,
-        response_schema: dict | None = None,
+        response_schema: dict | None = None, capture_response: ResponseCapture | None = None,
     ) -> dict:
-        if not self.configured:
+        api_key = self._api_key
+        if not api_key:
             raise LLMError(409, "GEMINI_KEY_REQUIRED", "Add your Gemini API key to start chatting.")
         structured = None
         if response_schema is not None:
@@ -57,7 +59,7 @@ class GeminiAdapter:
             }
         try:
             async with genai.Client(
-                api_key=self._api_key,
+                api_key=api_key,
                 http_options=types.HttpOptions(
                     timeout=int(self.timeout_seconds * 1000),
                     retry_options=types.HttpRetryOptions(attempts=1),
@@ -82,6 +84,8 @@ class GeminiAdapter:
         except Exception as error:
             provider_status = error.code if isinstance(error, errors.APIError) else None
             raise _provider_error(error, metadata(provider_status)) from None
+        if capture_response is not None:
+            await capture_response(_model_response(response), secret=api_key)
         parts = response.candidates[0].content.parts or [] if response.candidates and response.candidates[0].content else []
         text = "".join(part.text for part in parts if part.text and not part.thought)
         calls = [{"name": part.function_call.name, "args": part.function_call.args or {},
@@ -110,6 +114,22 @@ class GeminiAdapter:
             except InvalidToolReply as error:
                 raise LLMError(502, "GEMINI_INVALID_REPLY", str(error), metadata=metadata(200)) from None
         return result
+
+
+def _model_response(response) -> dict:
+    candidates = []
+    for candidate in response.candidates or []:
+        parts = []
+        if candidate.content:
+            for part in candidate.content.parts or []:
+                if part.thought:
+                    continue
+                if part.text is not None:
+                    parts.append({"text": part.text})
+                if part.function_call is not None:
+                    parts.append({"functionCall": part.function_call.model_dump(mode="json", exclude_none=True)})
+        candidates.append(parts)
+    return {"candidates": candidates}
 
 
 def _provider_error(error: Exception, metadata: dict) -> LLMError:

@@ -50,8 +50,8 @@ export interface TaskHandoff {
   id: string;
   role: "planner" | "architect" | "tester" | "coder";
   instructions: string;
-  featureTitle?: string;
-  featureDescription?: string;
+  featureTitle?: string | null;
+  featureDescription?: string | null;
   createdAt: string;
 }
 export interface ArtifactFile {

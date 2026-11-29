@@ -94,6 +94,10 @@ class Settings:
     codex_timeout_seconds: float = 150.0
     codex_transport: CodexTransport = CodexTransport.APP_SERVER
 
+    @property
+    def llm_response_path(self) -> Path:
+        return self.llm_record_path.with_name(f"{self.llm_record_path.stem}-responses.jsonl")
+
 
 def load_settings() -> Settings:
     """Build settings from environment variables, falling back to defaults.

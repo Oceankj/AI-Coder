@@ -10,6 +10,7 @@ from time import perf_counter
 import httpx
 
 from ai_coder.config import Provider
+from ai_coder.llm.adapter import ResponseCapture
 from ai_coder.llm.errors import LLMError
 from ai_coder.llm.structured_output import InvalidToolReply, NativeStructuredRequest
 
@@ -41,9 +42,10 @@ class GroqAdapter:
 
     async def complete(
         self, messages: list[dict], *, system_instruction: str, tools: list[dict] | None = None,
-        response_schema: dict | None = None,
+        response_schema: dict | None = None, capture_response: ResponseCapture | None = None,
     ) -> dict:
-        if not self.configured:
+        api_key = self._api_key
+        if not api_key:
             raise LLMError(409, "GROQ_KEY_REQUIRED", "Add your Groq API key to start chatting.")
         started = perf_counter()
         original_instructions = system_instruction
@@ -81,9 +83,11 @@ class GroqAdapter:
                     api_calls += 1
                     response = await client.post(
                         "https://api.groq.com/openai/v1/chat/completions",
-                        headers={"Authorization": f"Bearer {self._api_key}"},
+                        headers={"Authorization": f"Bearer {api_key}"},
                         json=payload,
                     )
+                    if capture_response is not None:
+                        await capture_response(_model_response(response), secret=api_key)
                     if structured is not None and structured.tools and _error_code(response) == "json_validate_failed":
                         # Groq may reject the nested answer. Retry once with just the final role schema.
                         structured = NativeStructuredRequest(response_schema, None)
@@ -127,6 +131,26 @@ class GroqAdapter:
                 raise LLMError(502, "GROQ_INVALID_REPLY", str(error), metadata=metadata) from None
         result["usage"]["apiCalls"] = api_calls
         return {**result, "timing": timing}
+
+
+def _model_response(response: httpx.Response) -> dict:
+    recorded = {"status": response.status_code}
+    try:
+        body = response.json()
+    except ValueError:
+        return recorded
+    if isinstance(body, dict):
+        if response.is_success and isinstance(body.get("choices"), list):
+            recorded["choices"] = [
+                {key: message[key] for key in ("content", "tool_calls", "refusal") if key in message}
+                for choice in body["choices"] if isinstance(choice, dict)
+                and isinstance(message := choice.get("message"), dict)
+            ]
+        elif (_error_code(response) == "json_validate_failed" or _tool_use_failed(response)):
+            error = body.get("error")
+            if isinstance(error, dict) and "failed_generation" in error:
+                recorded["failedGeneration"] = error["failed_generation"]
+    return recorded
 
 
 def _tool_use_failed(response: httpx.Response) -> bool:

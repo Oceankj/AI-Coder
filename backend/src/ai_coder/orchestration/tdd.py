@@ -22,7 +22,7 @@ from ai_coder.models import RUN_STOP_REQUESTED, AgentRole, TaskFeature
 from ai_coder.mcp.tools.files import MAX_FILE_BYTES, FileTools
 from ai_coder.mcp.tools.scope import ToolScope
 from ai_coder.workspaces.browser import BROWSER_STARTER_FILES, has_unimplemented_browser_entry, seed_browser_project
-from ai_coder.workspaces.checks import run_checks
+from ai_coder.workspaces.checks import IMPORT_SCOPE_CHECK, run_checks
 from ai_coder.workspaces.environment import (
     BROWSER_TEST_PACKAGES, PackageInstallError, PackageRequested, missing_npm_package, install_approved_packages,
 )
@@ -167,10 +167,12 @@ class TDDRun:
         await self.prepare_browser_tests(state)
         self.storage.update_run(self.ctx, active_role=None)
         feature = state["features"][state["index"]]
+        unavailable_imports = self.upcoming_implementation_files(state)
         passed_files = []
         for path in feature["testFiles"]:
             check = await run_checks(
                 self.storage, self.ctx, test_file=path, implementation_files=feature["implementationFiles"],
+                unavailable_imports=unavailable_imports,
             )
             self.storage.record_checks(self.ctx, check, feature_number=state["index"] + 1, phase=phase)
             if check.outcome == "failed":
@@ -252,11 +254,24 @@ class TDDRun:
             return project_path
         return None
 
+    @staticmethod
+    def upcoming_implementation_files(state: State) -> set[str]:
+        finished_or_current = {
+            path for feature in state["features"][:state["index"] + 1]
+            for path in feature.get("implementationFiles", [])
+        }
+        return {
+            path for feature in state["features"][state["index"] + 1:]
+            for path in feature.get("implementationFiles", [])
+        } - finished_or_current
+
     async def assess(self, state: State, phase: Phase):
         check = state["execution"]
         missing = self.missing_implementation(state) if check["outcome"] == "failed" and not check["timedOut"] else None
         syntax = re.search(r"\[runChecks\] Syntax error in (test|implementation) file: ([^\n]+)", check.get("log", ""))
-        if check.get("testFile") and check["exitCode"] == 0 and check["passed"] == 0:
+        if check.get("command") == IMPORT_SCOPE_CHECK:
+            assessment = Assessment(decision=Decision.TEST_INVALID, reason=check["log"])
+        elif check.get("testFile") and check["exitCode"] == 0 and check["passed"] == 0:
             assessment = Assessment(
                 decision=Decision.TEST_INVALID, reason=f"No test passed in {check['testFile']}.",
             )

@@ -313,7 +313,9 @@ def test_groq_invalid_tool_call_is_distinguished_from_bad_request(settings, monk
 
 
 def test_tool_call_format_retry_is_counted(settings, monkeypatch):
-    bad = httpx.Response(400, json={"error": {"code": "tool_use_failed", "failed_generation": "bad"}})
+    bad = httpx.Response(400, json={"error": {
+        "code": "tool_use_failed", "failed_generation": "bad fixture", "message": "transport diagnostic",
+    }})
     transport = AsyncMock(side_effect=[bad, reply("Done")])
     monkeypatch.setattr(httpx.AsyncClient, "post", transport)
     app = create_app(replace(settings, groq_api_key="fixture"))
@@ -331,6 +333,13 @@ def test_tool_call_format_retry_is_counted(settings, monkeypatch):
     assert transport.await_args_list[1].kwargs["json"]["temperature"] == 0.1
     completed = json.loads(settings.llm_record_path.read_text().splitlines()[-1])
     assert completed["apiCalls"] == 2
+    saved = [json.loads(line) for line in settings.llm_response_path.read_text().splitlines()]
+    assert [entry["attempt"] for entry in saved] == [1, 2]
+    assert all(entry["callId"] == completed["callId"] for entry in saved)
+    assert [entry["response"] for entry in saved] == [
+        {"status": 400, "failedGeneration": "bad [redacted]"},
+        {"status": 200, "choices": [{"content": "Done"}]},
+    ]
 
 
 def test_native_schema_rejection_retries_once_with_final_schema(monkeypatch):

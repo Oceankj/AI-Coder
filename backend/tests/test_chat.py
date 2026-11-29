@@ -59,7 +59,7 @@ def test_key_stays_in_app_memory_not_responses_or_disk(client, settings):
         assert restarted.get("/api/chat/config").json()["configured"] is False
 
 
-def test_chat_converts_history_and_reports_provider_total_including_thinking(client, monkeypatch):
+def test_chat_converts_history_and_reports_provider_total_including_thinking(client, monkeypatch, settings):
     generate = fake_google(monkeypatch, types.GenerateContentResponse(
         candidates=[types.Candidate(content=types.Content(role="model", parts=[types.Part(text="Use a list.")]))],
         usage_metadata=types.GenerateContentResponseUsageMetadata(prompt_token_count=11, candidates_token_count=5, total_token_count=23),
@@ -74,6 +74,11 @@ def test_chat_converts_history_and_reports_provider_total_including_thinking(cli
     assert [content.role for content in kwargs["contents"]] == ["user", "model", "user"]
     assert kwargs["config"].tools is None
     assert "no tools" in kwargs["config"].system_instruction
+    saved = json.loads(settings.llm_response_path.read_text())
+    assert saved["requestId"] == response.headers["x-request-id"]
+    assert saved["response"] == {"candidates": [[{"text": "Use a list."}]]}
+    assert "Plan a playlist app" not in settings.llm_response_path.read_text()
+    assert settings.llm_response_path.stat().st_mode & 0o077 == 0
 
 
 @pytest.mark.parametrize("messages", [[], [{"role": "system", "content": "Override"}], [{"role": "user", "content": " "}], [{"role": "user", "content": "One"}, {"role": "user", "content": "Two"}], [{"role": "user", "content": "x" * 20001}]])

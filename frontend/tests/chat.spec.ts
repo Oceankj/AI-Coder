@@ -251,6 +251,10 @@ test("run failure becomes a durable chat entry after reopening the app", async (
       error: "Gemini's quota or rate limit was reached.",
       checks: { build: "not_run", tests: "not_run" }, usage: { apiCalls: 1 },
     }),
+    handoffs: () => [{
+      id: "planner-1", role: "planner", instructions: "Plan the application.",
+      featureTitle: null, featureDescription: null, createdAt: "2026-11-21T00:00:01Z",
+    }],
   });
   await page.goto("/");
   await addKey(page);
@@ -263,6 +267,7 @@ test("run failure becomes a durable chat entry after reopening the app", async (
   await page.reload();
   await expect(page.locator(".draft-message")).toContainText("Build a playlist app");
   await expect(page.locator(".assistant-message")).toContainText("Started the run.");
+  await expect(page.locator(".handoff-message")).toHaveCount(1);
   await expect(page.locator(".task-message[data-state=failed]")).toHaveCount(1);
   await expect(page.locator(".task-message[data-state=failed]")).toContainText("quota or rate limit");
   const stored = await page.evaluate(() => new Promise<unknown>((resolve, reject) => {
@@ -276,7 +281,10 @@ test("run failure becomes a durable chat entry after reopening the app", async (
   }));
   expect(stored).toMatchObject({
     messages: [{ role: "user", content: "Build a playlist app" }, { role: "assistant", content: "Started the run." }],
-    notices: [{ state: "failed", text: "Failed · Gemini's quota or rate limit was reached." }],
+    notices: [
+      { kind: "handoff", role: "planner" },
+      { state: "failed", text: "Failed · Gemini's quota or rate limit was reached." },
+    ],
   });
   expect(await page.evaluate(() => localStorage.getItem("ai-coder-chat-v1:alpha"))).toBeNull();
   await page.getByRole("button", { name: "New chat", exact: true }).click();

@@ -5,6 +5,10 @@
 from typing import Protocol
 
 
+class ResponseCapture(Protocol):
+    async def __call__(self, response: dict, *, secret: str = "") -> None: ...
+
+
 class ModelAdapter(Protocol):
     model: str
     timeout_seconds: float
@@ -23,7 +27,7 @@ class ModelAdapter(Protocol):
 
     async def complete(
         self, messages: list[dict], *, system_instruction: str, tools: list[dict] | None = None,
-        response_schema: dict | None = None,
+        response_schema: dict | None = None, capture_response: ResponseCapture | None = None,
     ) -> dict:
         """Check local prerequisites and return a normalized model decision."""
         ...

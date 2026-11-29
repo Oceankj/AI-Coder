@@ -218,6 +218,31 @@ small JSONL writer (`storage/records.py`) and are ignored by Git.
 tail -n 10 records/llm.jsonl
 ```
 
+### Model responses for debugging
+
+Chat and workflow model responses are saved locally in
+`backend/records/llm-responses.jsonl`. Changing `LLM_RECORD_PATH` also moves this
+file next to the metadata log, with `-responses.jsonl` appended to its stem.
+Join the files by `callId`. Each response includes its attempt number and the
+available request, workspace, run, and role identifiers.
+
+The gateway captures assistant text and tool requests before structured-output
+validation, including Codex retries and Groq rejected generations when Groq
+supplies them. Calls that fail without model output are diagnosed through the
+metadata log. The response file omits outgoing prompts, request headers,
+provider error messages, and reasoning traces, and redacts the configured key
+if it appears in model output. Model output can still contain
+private text or generated project code, so keep this file local. It is created
+with owner-only permissions, ignored by Git under the default records directory,
+and omitted from the Call records HTTP endpoint. Recording starts after a
+backend restart. Earlier responses cannot be backfilled.
+
+```bash
+jq -c 'select(.runId == "<run-id>" and .role == "coder")' records/llm-responses.jsonl
+```
+
+### Interpreting call records
+
 Large `providerMs` indicates waiting within the provider call; a large difference
 between `adapterMs` and `providerMs` suggests client setup/cleanup overhead.
 Timings do not measure the browser network path or separate the provider's queueing,

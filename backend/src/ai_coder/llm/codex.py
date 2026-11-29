@@ -99,7 +99,9 @@ class CodexAdapter:
             return False
         return status == 0 and b"logged in using chatgpt" in (stdout + stderr).lower()
 
-    async def complete(self, messages, *, system_instruction, tools=None, response_schema=None) -> dict:
+    async def complete(
+        self, messages, *, system_instruction, tools=None, response_schema=None, capture_response=None,
+    ) -> dict:
         """Request one structured decision and preserve tool history for the next turn."""
         if not self.configured:
             raise LLMError(503, "CODEX_CLI_UNAVAILABLE", "Install Codex CLI on the backend host and sign in locally.")
@@ -123,6 +125,8 @@ class CodexAdapter:
             started = perf_counter()
             final, usage = await self._run(prompt, schema)
             duration = round((perf_counter() - started) * 1000, 2)
+            if capture_response is not None:
+                await capture_response({"content": final})
             return self._decision(final, usage, tools, duration, response_schema=response_schema)
 
         try:

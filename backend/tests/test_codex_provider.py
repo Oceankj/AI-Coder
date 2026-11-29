@@ -330,3 +330,38 @@ def test_codex_native_role_output_and_tool_use_share_the_gateway(settings, monke
         assert validator.is_valid(reply)
         assert not validator.is_valid({"tool_calls": [], "content": json.dumps(final_turn["content"])})
     assert turns[1][1]["conversation"][-1]["content"] == "Existing test."
+    archive = [json.loads(line)["response"]["content"]
+               for line in settings.llm_response_path.read_text().splitlines()]
+    assert [json.loads(text) for text in archive] == [tool_turn, final_turn]
+
+
+def test_codex_rejected_file_batch_response_is_saved_for_the_run(settings, monkeypatch):
+    from dataclasses import replace
+
+    from ai_coder.agents.runtime import AgentExecutionError
+    from ai_coder.config import Provider
+    from ai_coder.models import RunContext
+    from ai_coder.orchestration.tdd import TDDRun
+    from scripted_gemini import planned_feature
+
+    app = create_app(replace(settings, codex_transport=CodexTransport.EXEC))
+    storage, gateway = app.state.storage, app.state.llm
+    workspace = storage.create_workspace("Rejected batch")
+    run = storage.create_run(workspace.id, "Build two files", [], provider=Provider.CODEX)
+    context = RunContext(workspace.id, run.id)
+    runner = TDDRun(storage, gateway, settings, context)
+    reply = {"content": {"files": [{"content": "export const archived = true;"}]}, "tool_calls": []}
+    script_process(gateway._adapters[Provider.CODEX], monkeypatch, event_stream(reply))
+
+    state = {"index": 0, "spec": "Build two files", "features": [
+        planned_feature(implementation=["app.js", "styles.css"], together=True),
+    ]}
+    with pytest.raises(AgentExecutionError, match="File response count"):
+        asyncio.run(runner.implement(state))
+
+    saved = json.loads(settings.llm_response_path.read_text())
+    assert saved["runId"] == run.id
+    assert saved["workspaceId"] == workspace.id
+    assert saved["role"] == "coder"
+    assert json.loads(saved["response"]["content"]) == reply
+    assert not (storage.project_dir(context) / "app.js").exists()

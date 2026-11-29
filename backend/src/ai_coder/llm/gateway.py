@@ -16,10 +16,11 @@ from ai_coder.storage.repository import FileStorage
 
 class LLMGateway:
     def __init__(self, adapters: dict[Provider, ModelAdapter], records: JsonlRecords,
-                 *, run_storage: FileStorage | None = None):
+                 *, run_storage: FileStorage | None = None, responses: JsonlRecords | None = None):
         self._adapters = adapters
         self._records = records
         self._run_storage = run_storage
+        self._responses = responses
 
     async def configuration(self, provider: Provider) -> dict:
         return await self._adapters[provider].configuration()
@@ -52,6 +53,14 @@ class LLMGateway:
         }
         if context:
             fields.update(workspaceId=context.workspace_id, runId=context.run_id, role=role.value if isinstance(role, AgentRole) else role)
+        attempt = 0
+
+        async def capture_response(response: dict, *, secret: str = "") -> None:
+            nonlocal attempt
+            attempt += 1
+            payload = _redact(response, secret) if secret else response
+            await self._responses.write({**fields, "attempt": attempt, "response": payload})
+
         started = perf_counter()
         await self._records.write({**fields, "event": AICallEvent.STARTED})
         try:
@@ -59,6 +68,8 @@ class LLMGateway:
                 options = {"tools": tools} if tools else {}
                 if response_schema is not None:
                     options["response_schema"] = response_schema
+                if self._responses is not None:
+                    options["capture_response"] = capture_response
                 result = await adapter.complete(messages, system_instruction=system_instruction, **options)
         except asyncio.CancelledError:
             await self._records.write({**fields, "event": AICallEvent.CANCELLED, "durationMs": round((perf_counter() - started) * 1000, 2)})
@@ -87,6 +98,16 @@ class LLMGateway:
                 "rateLimitLimit", "rateLimitUsed", "rateLimitRequested") if key in error.metadata}
         await self._records.write({**fields, "event": AICallEvent.FAILED, "status": error.status,
                                   "errorCode": error.code, "durationMs": round((perf_counter() - started) * 1000, 2), **safe})
+
+
+def _redact(value, secret: str):
+    if isinstance(value, str):
+        return value.replace(secret, "[redacted]")
+    if isinstance(value, dict):
+        return {_redact(key, secret): _redact(item, secret) for key, item in value.items()}
+    if isinstance(value, list):
+        return [_redact(item, secret) for item in value]
+    return value
 
 
 def _public_error(error: Exception, provider: str) -> LLMError:
