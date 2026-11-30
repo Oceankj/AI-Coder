@@ -332,7 +332,7 @@ def test_multiple_implementation_files_get_one_call_each(settings, monkeypatch, 
                 assert task["target"]["content"] is None
                 content = "exports.add = (a, b) => a + b;"
             else:
-                assert 'src="./app.js"' in task["target"]["content"]
+                assert "import { init } from './app.js'" in task["target"]["content"]
                 related = {file["path"]: file["content"] for file in task["relatedFiles"]}
                 assert related["add.cjs"] == "exports.add = (a, b) => a + b;"
                 content = "<title>Addition</title>"
@@ -392,8 +392,10 @@ def test_browser_starter_follows_the_plan_and_preserves_workspace_files(
             part.text = json.dumps({"decision": "expected_failure", "reason": "The starter lacks add."})
         elif prompt.startswith("Coder."):
             coder_inputs.append(task)
-            source = ("export const add = (a, b) => a + b;" if scenario == "new_browser"
-                      else "exports.add = (a, b) => a + b;")
+            source = ("export function init(mount) {}\nexport const add = (a, b) => a + b;"
+                      if scenario == "new_browser" else
+                      "export function init(mount) {}" if task["target"]["path"] == "app.js" else
+                      "exports.add = (a, b) => a + b;")
             part.text = json.dumps({"content": source})
         return response
 
@@ -411,24 +413,22 @@ def test_browser_starter_follows_the_plan_and_preserves_workspace_files(
         client.portal.call(app.state.scheduler.wait_idle)
         context = RunContext(ws.id, run.id)
         result = storage.get_run(ws.id, run.id)
-        if scenario == "missing_entry":
-            assert result.status == "blocked" and "Plan app.js or index.html" in result.error
-            assert not tester_inputs and not list(project.iterdir())
-            browser_test_install.assert_not_awaited()
-            return
-
         assert result.status == "completed", result.error
         starter_events = [event for event in storage.list_events(context) if event.type == "starter_created"]
         if scenario == "new_browser":
             assert list(tester_inputs[0]["browserStarter"]["files"]) == ["styles.css", "app.js", "index.html"]
             assert tester_inputs[0]["testPackages"] == BROWSER_TEST_PACKAGES
-            assert 'src="./app.js"' in (project / "index.html").read_text()
+            assert "import { init } from './app.js'" in (project / "index.html").read_text()
             assert (project / "styles.css").read_text() == "body { margin: 0; }"
             assert any(file["path"] == "index.html" for file in coder_inputs[0]["relatedFiles"])
             assert len(starter_events) == 1
             assert result.repair_count == 0
             assert any(event.type == "diagnosis" and "expected_failure" in event.message
                        for event in storage.list_events(context))
+        elif scenario == "missing_entry":
+            assert [task["target"]["path"] for task in coder_inputs] == ["add.cjs", "app.js"]
+            assert "export function init" in (project / "app.js").read_text()
+            assert len(starter_events) == 1
         else:
             assert "browserStarter" not in tester_inputs[0] and not starter_events
             assert not (project / "styles.css").exists()

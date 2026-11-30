@@ -140,7 +140,7 @@ def test_workspace_chat_runs_red_green_via_groq(settings, monkeypatch, browser_t
         assert detail["status"] == "blocked", detail
         context = RunContext(ws, body["runId"])
         assert app.state.storage.get_run(ws, body["runId"]).continuation["file_index"] == 1
-        assert 'src="./app.js"' in (app.state.storage.project_dir(context) / "index.html").read_text()
+        assert "import { init } from './app.js'" in (app.state.storage.project_dir(context) / "index.html").read_text()
         client.portal.call(app.state.runs.resume, context, "Retry the remaining file.")
         client.portal.call(app.state.scheduler.wait_idle)
         detail = client.get(base).json()
@@ -393,3 +393,24 @@ def test_native_schema_rejection_retries_once_with_final_schema(monkeypatch):
     assert all("tools" not in payload for payload in (first, second))
     assert result["usage"]["apiCalls"] == 2
     assert FileContent.model_validate_json(result["message"]["content"]).content.startswith("export")
+
+
+def test_missing_plan_spec_gets_one_strict_retry(monkeypatch):
+    import asyncio
+    from ai_coder.agents.planner import Plan
+    from ai_coder.llm.errors import LLMError
+    from ai_coder.llm.groq import GroqAdapter
+
+    rejected = httpx.Response(400, json={"error": {
+        "code": "json_validate_failed", "failed_generation": '{"browserApp":true,"features":[]}',
+    }})
+    transport = AsyncMock(return_value=rejected)
+    monkeypatch.setattr(httpx.AsyncClient, "post", transport)
+    adapter = GroqAdapter(api_key="fixture", model="openai/gpt-oss-20b", timeout_seconds=5)
+    with pytest.raises(LLMError) as error:
+        asyncio.run(adapter.complete([], system_instruction="Plan", response_schema=Plan.model_json_schema()))
+    first, retry = [call.kwargs["json"] for call in transport.await_args_list]
+    assert first["response_format"] == retry["response_format"]
+    assert retry["response_format"]["json_schema"]["strict"] is True
+    assert "Missing required fields: spec." in retry["messages"][-1]["content"]
+    assert error.value.code == "GROQ_SCHEMA_REJECTED"

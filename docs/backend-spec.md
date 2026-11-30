@@ -47,8 +47,8 @@ environment variable.
 | Setting | Variable | Default | Purpose |
 | --- | --- | --- | --- |
 | `workspaces_root` | `AI_CODER_WORKSPACES_ROOT` | `<repo>/workspaces` | Root directory for runtime data |
-| `max_repairs` | `AI_CODER_MAX_REPAIRS` | `3` | Repair rounds allowed per run (global cap across all features) |
-| `max_repairs_per_feature` | `AI_CODER_MAX_REPAIRS_PER_FEATURE` | `2` | Repair rounds allowed per feature, so one bad feature cannot eat the whole run |
+| `max_repairs` | `AI_CODER_MAX_REPAIRS` | `6` | Repair rounds allowed per run (global cap across all features) |
+| `max_repairs_per_feature` | `AI_CODER_MAX_REPAIRS_PER_FEATURE` | `4` | Repair rounds allowed per feature, so one bad feature cannot eat the whole run |
 | `max_features` | `AI_CODER_MAX_FEATURES` | `4` | Most features the Planner may split the work into (1 or more) |
 | `agent_timeout_seconds` | `AI_CODER_AGENT_TIMEOUT_SECONDS` | `600` | Longest one agent may work on one task; more than 0 |
 | `groq_timeout_seconds` | `GROQ_TIMEOUT_SECONDS` | `180` | Timeout for one Groq provider call (connection liveness); the gateway retries transient errors up to 3 attempts, so the worst case per model call stays inside `agent_timeout_seconds` |
@@ -105,7 +105,7 @@ The backend allows `GET` and `POST` from the configured origins and exposes the
 | 5 | What if a file is not UTF-8? | `415 UNSUPPORTED_FILE`. Generated projects contain only text files in practice. |
 | 6 | What happens to runs interrupted by a backend restart? | On startup, `queued` and `running` runs become `failed` with an explanatory error. |
 | 7 | Where does path validation live? | A basic version in `workspaces/service.py`, shared by the HTTP file route and the MCP file tools; stage 3 extends it with role permissions. |
-| 8 | How many repair rounds? | A per-feature budget of 2 (`max_repairs_per_feature`) plus a global cap of 3 per run (`max_repairs`), so one bad feature cannot eat the whole run. Per-feature counts live in `run.json` as `featureRepairCounts`. Transient provider errors do not consume budget: the gateway retries them, and an interrupted turn resumes at the same node. |
+| 8 | How many repair rounds? | A per-feature budget of 4 (`max_repairs_per_feature`) plus a global cap of 6 per run (`max_repairs`), so one bad feature cannot eat the whole run. Per-feature counts live in `run.json` as `featureRepairCounts`. Transient provider errors do not consume budget: the gateway retries them, and an interrupted turn resumes at the same node. |
 | 9 | What is the agent interface? | `execute(context, recorder)`; each agent creates its own MCP client because the MCP server is started per role. |
 | 10 | One pass for the whole app, or one per feature? | One per feature: the Planner splits the work into at most `max_features` (default 4) features, and each goes Coder → Tester before the next starts. See [Run lifecycle](#run-lifecycle). |
 | 11 | Should an LLM agent assign and monitor the work? | No. Splitting the work needs judgement and is the Planner's job; assigning and monitoring follow fixed rules, so the orchestrator is ordinary code: predictable, testable, and free of API calls. |

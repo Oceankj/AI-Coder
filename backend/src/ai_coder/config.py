@@ -70,12 +70,11 @@ class EnvVar(StrEnum):
 class Settings:
     # Root directory for runtime data; see workspaces/README.md for the layout.
     workspaces_root: Path = REPO_ROOT / "workspaces"
-    # Repair rounds (Coder -> Tester again after failing tests) allowed per run,
-    # shared by all features, to bound LLM calls on the free Gemini tier.
-    max_repairs: int = 3
+    # Repair rounds shared by all features; keep a global cap on model work.
+    max_repairs: int = 6
     # Repair rounds allowed for a single feature. One bad feature must not eat
     # the whole run budget; the global max_repairs cap still bounds the total.
-    max_repairs_per_feature: int = 2
+    max_repairs_per_feature: int = 4
     # Most features the Planner may split the work into; each feature costs a
     # Coder and a Tester pass.
     max_features: int = 4

@@ -79,6 +79,16 @@ def _validate_plan(plan: Plan, *, limit: int, pending_count: int | None, existin
         raise AgentExecutionError(f"Planner must return at most {limit} features.")
     if pending_count is not None and len(plan.features) != pending_count:
         raise AgentExecutionError(f"Planner must return exactly {pending_count} pending features in order.")
+    if plan.is_browser_app and "index.html" not in existing_files:
+        # The starter page always imports root app.js. Each feature must wire
+        # its behavior there until a feature replaces the entry page.
+        custom_entry = next(
+            (index for index, feature in enumerate(plan.features)
+             if "index.html" in feature.implementationFiles), len(plan.features),
+        )
+        for feature in plan.features[:custom_entry]:
+            if "app.js" not in feature.implementationFiles:
+                feature.implementationFiles.append("app.js")
     available_paths = set(existing_files)
     for feature in plan.features:
         available_paths.update(feature.checks.testFiles)
@@ -101,14 +111,11 @@ def _validate_plan(plan: Plan, *, limit: int, pending_count: int | None, existin
                 raise AgentExecutionError("Planner implementationFiles must exclude tests and managed dependency paths.")
         for path in feature.relatedFiles:
             _plan_path(path, "relatedFiles")
-            if path not in available_paths:
-                raise AgentExecutionError(f"Planner relatedFiles contains an unknown path: {path!r}.")
+        # relatedFiles is optional reading context, not a file creation plan.
+        # A guessed path cannot be read; discard it without blocking a valid plan.
+        feature.relatedFiles = [path for path in feature.relatedFiles if path in available_paths]
         for path in feature.checks.stylesheets:
             _plan_path(path, "stylesheets")
-    if plan.is_browser_app and "index.html" not in existing_files:
-        planned = {path for feature in plan.features for path in feature.implementationFiles}
-        if "app.js" not in {*existing_files, *planned} and "index.html" not in planned:
-            raise AgentExecutionError("Plan app.js or index.html to connect the browser feature to the starter page.")
 
 
 def _plan_path(path: str, field: str) -> str:
@@ -142,9 +149,12 @@ class Planner:
             AgentRole.PLANNER, self.SYSTEM_PROMPT, payload,
             instructions="Planner. Cover the request in "
             + (f"exactly {pending_count} ordered features. " if pending_count is not None else f"at most {limit} ordered features. ")
-            + "Use project-relative paths such as test/app.test.js, without a ./ prefix. "
+            + "Include a nonempty top-level spec describing the requested application and its public interfaces. "
+            "Use project-relative paths such as test/app.test.js, without a ./ prefix. "
             f"Every testFiles path must end in {TEST_FILE_SUFFIX}. List unique testFiles and implementationFiles paths per feature. "
-            "List relatedFiles only when needed. Exclude tests and managed npm files from implementationFiles. "
+            "List relatedFiles only when needed and only when the path is in the existing files inventory, "
+            "another feature's implementationFiles or testFiles, or the browser starter. "
+            "Omit guessed paths from relatedFiles. Exclude tests and managed npm files from implementationFiles. "
             "Default to one test file per feature. Each feature must be testable using its own targets and "
             "existing or earlier dependencies. Keep UI and behavior together if the same test needs both. "
             "Use files.snippets and files.referencedBy to inspect existing code and direct callers. Read more with readFile as needed. "
@@ -155,8 +165,12 @@ class Planner:
             "Fill checks.testFiles for user interactions and other behavior. "
             "Use checks.stylesheets and checks.computedStyles only for stylesheet loading and objective CSS requirements on index.html. "
             "Use [] for unused check types. Give Coder the files needed to pass each check. "
-            "Without a root index.html, the starter supplies index.html with #app, an ES module app.js, and styles.css. "
-            "If neither index.html nor app.js already exists, plan at least one of those files for a browser project. "
+            "Without a root index.html, the starter supplies index.html with #app, styles.css, "
+            "and app.js exporting init(mount). The page calls init(#app) on load. "
+            "For a new browser project, init(mount) renders the page and does not return a service object. "
+            "Public functions must be named exports from root app.js, which may re-export feature modules. "
+            "Until a planned index.html replaces the starter page, each feature must work through root app.js. "
+            "The backend adds root app.js to those features' targets if you omit it. "
             "Use the starter's app.js for new browser behavior, or follow the actual entry module in existing HTML. "
             "If pendingFeatures is present, assign paths in order. Otherwise, on clarification revise only the current feature.",
             stage="Planner",

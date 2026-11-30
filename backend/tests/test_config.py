@@ -17,8 +17,8 @@ def test_defaults_without_environment():
 
 def test_defaults():
     settings = Settings()
-    assert settings.max_repairs == 3
-    assert settings.max_repairs_per_feature == 2
+    assert settings.max_repairs == 6
+    assert settings.max_repairs_per_feature == 4
     assert settings.max_features == 4
     assert settings.agent_timeout_seconds == 600
     assert settings.setup_timeout_seconds == 120

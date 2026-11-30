@@ -77,6 +77,7 @@ class GroqAdapter:
             sent = perf_counter()
             api_calls = 0
             invalid_tool_call_retries = 0
+            schema_retried = False
             rate_limit_retries = 0
             try:
                 while True:
@@ -95,6 +96,13 @@ class GroqAdapter:
                                    "messages": [{"role": "system", "content": original_instructions +
                                                  "\nReturn only the final answer using the supplied JSON schema."},
                                                 *history[1:]]}
+                        continue
+                    if structured and not schema_retried and _error_code(response) == "json_validate_failed":
+                        schema_retried = True
+                        hint = _schema_retry_hint(response, structured.schema)
+                        payload = {**payload, "messages": [
+                            *payload["messages"], {"role": "user", "content": hint},
+                        ]}
                         continue
                     if (tools and invalid_tool_call_retries < MAX_INVALID_TOOL_CALL_RETRIES
                             and _tool_use_failed(response)):
@@ -172,6 +180,21 @@ def _error_code(response: httpx.Response) -> str | None:
         return response.json().get("error", {}).get("code")
     except (ValueError, AttributeError):
         return None
+
+
+def _schema_retry_hint(response: httpx.Response, schema: dict) -> str:
+    required = schema.get("required", [])
+    raw = response.json()["error"].get("failed_generation")
+    try:
+        candidate = json.loads(raw) if isinstance(raw, str) else raw
+    except (ValueError, RecursionError):
+        candidate = None
+    hint = "Regenerate the complete answer using the supplied JSON schema."
+    if isinstance(candidate, dict):
+        missing = [name for name in required if name not in candidate]
+        if missing:
+            return hint + " Missing required fields: " + ", ".join(missing) + "."
+    return hint + " Include every required field with its declared type."
 
 
 def _response_format(schema, structured):

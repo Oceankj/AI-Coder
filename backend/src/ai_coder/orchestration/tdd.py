@@ -21,9 +21,12 @@ from ai_coder.llm.errors import LLMError
 from ai_coder.models import RUN_STOP_REQUESTED, AgentRole, TaskFeature
 from ai_coder.mcp.tools.files import FileTools
 from ai_coder.mcp.tools.scope import ToolScope
-from ai_coder.workspaces.browser import BROWSER_STARTER_FILES, TEST_LOADER_PATH, seed_browser_project, seed_test_loader
+from ai_coder.workspaces.browser import (
+    BROWSER_STARTER_FILES, TEST_HARNESS_CONTRACT_MARKER, TEST_LOADER_PATH,
+    seed_browser_project, seed_test_loader,
+)
 from ai_coder.workspaces.browser_checks import BROWSER_CHECK_COMMAND, BrowserChecks, run_browser_checks
-from ai_coder.workspaces.checks import IMPORT_SCOPE_CHECK, SYNTAX_FAILURE, check_test_harness_viability, run_checks
+from ai_coder.workspaces.checks import IMPORT_SCOPE_CHECK, SYNTAX_FAILURE, run_checks
 from ai_coder.workspaces.environment import (
     BROWSER_TEST_PACKAGES, PackageInstallError, PackageRequested, missing_npm_package, install_approved_packages,
 )
@@ -32,6 +35,23 @@ from ai_coder.workspaces.permissions import authorize_read, can_read, is_test_fi
 
 Route = Literal["tests", "code", "advance", "pause"]
 Phase = Literal["Red", "Green"]
+
+
+def planner_feature_input(feature: dict) -> dict:
+    """Present a stored feature in the Planner's output shape when revising it."""
+    browser_checks = feature.get("browserChecks") or {}
+    return {
+        "title": feature["title"],
+        "criteria": feature["criteria"],
+        "checks": {
+            "testFiles": feature.get("testFiles", []),
+            "stylesheets": browser_checks.get("stylesheets", []),
+            "computedStyles": browser_checks.get("computedStyles", []),
+        },
+        "implementationFiles": feature.get("implementationFiles", []),
+        "relatedFiles": feature.get("relatedFiles", []),
+        "publicInterface": feature.get("publicInterface"),
+    }
 # Each feature or repair may visit several graph nodes; leave room for routing and reporting.
 GRAPH_STEPS_PER_FEATURE_OR_REPAIR = 12
 MAX_FILE_CONTEXT_CHARS = 18_000
@@ -46,8 +66,8 @@ MAX_VIABILITY_REPAIRS_PER_FEATURE = 2
 DIAGNOSIS_HARNESS_CONTEXT = (
     "The runner executes test files in Node.js with the fixed command in execution.command. "
     "A JSDOM document created inside a test is a separate realm: code imported with import() or "
-    "require() in the test runs in Node, not inside the JSDOM window, unless the test installs "
-    "the JSDOM document as the global document or loads the module through test/helpers/loadApp.js."
+    "require() in the test runs in Node. App code can access the test DOM when the test installs "
+    "the document globally, uses test/helpers/loadApp.js, or passes the document or mount to the app."
 )
 
 
@@ -104,11 +124,11 @@ class TDDRun:
         existing_paths = [file.path for file in self.storage.list_project_files(self.ctx)]
         limit = self.settings.max_features
         if legacy:
-            payload.update(pendingFeatures=pending, previousSpec=state["spec"])
+            payload.update(pendingFeatures=[planner_feature_input(item) for item in pending], previousSpec=state["spec"])
             limit = len(pending)
         elif revising:
             payload.update(
-                feature=pending[0], previousSpec=state["spec"],
+                feature=planner_feature_input(pending[0]), previousSpec=state["spec"],
                 previousAssessment=state.get("assessment"), execution=state.get("execution"),
             )
             limit = 1
@@ -236,6 +256,20 @@ class TDDRun:
         if (any(feature.get("testFiles") for feature in checked_features)
                 or any(is_test_file(file.path) for file in self.storage.list_project_files(self.ctx))):
             suite = await run_checks(self.storage, self.ctx)
+            if suite.outcome == "failed" and not suite.timed_out and suite.exit_code is not None:
+                failed_path = re.match(r"not ok - ([^:\n]+):", suite.log)
+                earlier_tests = {
+                    path for feature in state["features"][:state["index"]]
+                    for path in feature.get("testFiles", [])
+                }
+                if failed_path and failed_path.group(1) in earlier_tests:
+                    self.storage.record_checks(
+                        self.ctx, suite, feature_number=state["index"] + 1, phase="Regression",
+                    )
+                    return {"execution": {
+                        **suite.to_json(), "testFile": failed_path.group(1), "regression": True,
+                        "log": suite.log if len(suite.log) <= 4000 else suite.log[:500] + "\n…\n" + suite.log[-3500:],
+                    }}
             self.record_regression(state, suite)
         plans = [
             BrowserChecks.model_validate(feature["browserChecks"])
@@ -326,7 +360,7 @@ class TDDRun:
         if not browser_check and not syntax and check["outcome"] == "failed" and not check["timedOut"]:
             missing = self.missing_implementation(state)
         diagnosis_role = None
-        viability_repair = False
+        viability_repair = TEST_HARNESS_CONTRACT_MARKER in check.get("log", "")
         if browser_check:
             reason = check["log"]
             paths = state["features"][state["index"]]["implementationFiles"]
@@ -345,6 +379,10 @@ class TDDRun:
             else:
                 decision = Decision.EXPECTED_FAILURE if phase == "Red" else Decision.IMPLEMENTATION_DEFECT
             assessment = Assessment(decision=decision, reason=reason)
+        elif viability_repair:
+            detail = next((line.strip() for line in check["log"].splitlines()
+                           if TEST_HARNESS_CONTRACT_MARKER in line), TEST_HARNESS_CONTRACT_MARKER)
+            assessment = Assessment(decision=Decision.TEST_INVALID, reason=detail[:500])
         elif check.get("command") == IMPORT_SCOPE_CHECK:
             assessment = Assessment(decision=Decision.TEST_INVALID, reason=check["log"])
         elif check.get("testFile") and check["exitCode"] == 0 and check["passed"] == 0:
@@ -374,31 +412,17 @@ class TDDRun:
             if unavailable := self.upcoming_implementation_files(state):
                 task["laterImplementationFiles"] = sorted(unavailable)
             task["harness"] = DIAGNOSIS_HARNESS_CONTEXT
-            test_content = None
             if path := check.get("testFile"):
                 files = FileTools(ToolScope(self.storage, self.ctx, AgentRole.TESTER))
                 test_content = files.read_file(path)
                 task["test"] = {"path": path, "content": test_content[:MAX_FILE_CONTEXT_CHARS]}
                 if len(test_content) > MAX_FILE_CONTEXT_CHARS:
                     task["test"]["truncated"] = True
-            if phase == "Red" and test_content is not None:
-                # Deterministic harness-viability check: a test that cannot
-                # observe the implementation goes back to Tester without a
-                # model diagnosis and without spending repair budget.
-                viability = check_test_harness_viability(
-                    test_content, test_path=check["testFile"],
-                    project_dir=self.storage.project_dir(self.ctx),
-                    project_files=[file.path for file in self.storage.list_project_files(self.ctx)],
-                )
-                if viability is not None:
-                    assessment = Assessment(decision=Decision.HARNESS_DEFECT, reason=viability)
-                    viability_repair = True
-            if not viability_repair:
-                diagnosis_role = AgentRole.TESTER
-                assessment = await Tester(self.runtime).assess_execution(
-                    task,
-                    phase=phase, task_record=self.task_record(state),
-                )
+            diagnosis_role = AgentRole.TESTER
+            assessment = await Tester(self.runtime).assess_execution(
+                task, phase=phase, task_record=self.task_record(state),
+            )
+            viability_repair = phase == "Red" and assessment.decision == Decision.HARNESS_DEFECT
         route, assessment = self.route_assessment(assessment, state, phase)
         # A failed test hook can be an incomplete test setup. Give the Tester
         # one chance to repair it; an ordinary requirement blocker still pauses.
@@ -411,7 +435,7 @@ class TDDRun:
             route = "tests"
         viability_update = None
         if viability_repair:
-            # A harness defect found by the deterministic viability check goes
+            # A harness defect diagnosed during Red goes
             # back to Tester without spending repair budget: the Tester is
             # fixing its own loading, not the implementation. Cap rewrites per
             # feature so a harness that cannot be made viable pauses the run.
@@ -517,7 +541,10 @@ class TDDRun:
         task["target"] = snapshot(target_path)
         related = [*feature.get("relatedFiles", []), *feature["testFiles"], *feature["implementationFiles"]]
         if role == AgentRole.CODER:
-            task["tests"] = [snapshot(path) for path in feature["testFiles"]]
+            execution = state.get("execution") or {}
+            regression_path = execution.get("testFile") if execution.get("regression") else None
+            test_paths = [*feature["testFiles"], *([regression_path] if regression_path else [])]
+            task["tests"] = [snapshot(path) for path in dict.fromkeys(test_paths)]
             related = [path for path in related if path not in feature["testFiles"]]
             if state.get("browser_starter"):
                 related.extend(BROWSER_STARTER_FILES)
@@ -542,6 +569,8 @@ class TDDRun:
                 ("testFile", "passedTestFiles", "command", "outcome", "exitCode", "timedOut", "passed", "failed", "log")
                 if key in execution
             }
+            if execution.get("regression"):
+                task["execution"]["regression"] = True
         if state.get("assessment"):
             task["assessment"] = state["assessment"]
         if state.get("clarification"):
@@ -624,7 +653,7 @@ class TDDRun:
         # Existing continuations stored the phase in the substep name.
         if step in {"red", "red_review"}:
             phase = "Red"
-        elif step in {"green", "diagnose"}:
+        elif step in {"green", "diagnose", "regression_diagnose"}:
             phase = "Green"
         elif step == "regression":
             phase = state.get("phase", "Green")
@@ -632,10 +661,12 @@ class TDDRun:
             phase = state["phase"]
         state = {**state, "phase": phase}
         result = {}
-        if step not in {"red_review", "diagnose"}:
+        if step not in {"red_review", "diagnose", "regression_diagnose"}:
             result = await self.run_step(phase.lower(), state, self.check, phase)
         checked = {**state, **result}
-        if phase == "Green" and self.passed(checked):
+        if step == "regression_diagnose":
+            route = "regression_diagnose"
+        elif phase == "Green" and self.passed(checked):
             route = "advance"
         else:
             diagnosis = "red_review" if phase == "Red" else "diagnose"
@@ -648,14 +679,25 @@ class TDDRun:
             return Command(goto=END)
         if route == "advance":
             # On retry, verify the current files again before running the suite.
-            await self.run_step("regression", checked, self.check_regression)
+            regression = await self.run_step("regression", checked, self.check_regression)
+            if regression:
+                checked = {**checked, **regression}
+                route = "regression_diagnose"
+        if route == "regression_diagnose":
+            assessment = await self.run_step("regression_diagnose", checked, self.assess, "Green")
+            regression_route = assessment.pop("route")
+            if regression_route != "code":
+                await self.pause({**checked, **assessment}, reason=assessment["assessment"]["reason"])
+                return Command(goto=END)
+            return Command(update={**result, **checked, **assessment, "phase": "Green", "resume_node": ""}, goto="code")
+        if route == "advance":
             return Command(update={**result, "resume_node": "advance"}, goto="plan")
         return Command(update={**result, "resume_node": ""}, goto=route)
 
     @staticmethod
     def resume_at(state):
         step = state.get("resume_node", "plan")
-        if step in {"red", "green", "red_review", "diagnose", "regression"}:
+        if step in {"red", "green", "red_review", "diagnose", "regression", "regression_diagnose"}:
             return "verify"
         if step in {"tests", "code"}:
             return step

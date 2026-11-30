@@ -28,15 +28,19 @@ Generated projects use native HTML, CSS and JavaScript with a fixed,
 read-only `node:test` runner. When Planner identifies a browser app and the
 workspace has no root `index.html`, the workflow creates the missing
 `index.html`, `styles.css`, and `app.js` before Tester runs. The default page
-loads `app.js` as an ES module and provides an `#app` mount element. A workspace
-with an entry page uses its existing files. For browser projects the backend provisions
-`jsdom` as a development dependency before verification or test authorship.
+imports `init` from `app.js` as an ES module and calls it with the `#app` mount element. A workspace
+with an entry page uses its existing files.
+For a new browser project using that starter entry, plan validation adds root
+`app.js` to each feature's implementation targets until a feature replaces
+`index.html`, so each earlier feature can connect its code before its own browser checks. Unknown `relatedFiles` are omitted
+because they are optional reading context; implementation and test target
+paths remain validated. For browser projects the backend provisions `jsdom`
+as a development dependency before verification or test authorship.
 The Tester receives the available package in `testPackages`. For browser projects
 the backend also provisions the canonical DOM test loader at
 `test/helpers/loadApp.js`, which installs the JSDOM document as the global
-document before importing the app module; DOM tests must load the app through
-it instead of importing app code in Node and asserting on a separate JSDOM
-document (see the contract in [interfaces.md](interfaces.md)). When Red fails
+document before importing the app module. Tests may also pass the JSDOM
+document or mount element directly to an initializer (see the contract in [interfaces.md](interfaces.md)). When Red fails
 because the starter entry still needs the planned implementation, the workflow
 can send the first implementation task to Coder. Real browser
 checks still cover rendering and actual downloads. The backend packages
@@ -72,7 +76,7 @@ flowchart TD
     review --> redRoute{"LangGraph routes the Tester's assessment"}
     redRoute -->|"Feature is missing as expected: Red"| code["Coder agent reads the spec, tests and failure, then returns implementation content for the workflow to write"]
     redRoute -->|"Test is invalid or misses a criterion"| write
-    redRoute -->|"Test harness cannot observe the implementation (deterministic check)"| write
+    redRoute -->|"Test harness cannot observe the implementation"| write
     redRoute -->|"Failed test hook reported blocked; one setup repair"| write
     redRoute -->|"Already passing and criteria verified"| regression["Run the full project suite"]
     redRoute -->|"Unclear spec or environment blocker"| pause["Record the blocker and notify the Coordinator"]
@@ -90,13 +94,15 @@ flowchart TD
 
 Both phases of the verify node check the same planned files in order, stopping at the first failure. Each file must register at least one passing test. A test repair targets the failed file, then verification starts from the first planned file again. Each hands the next agent a recorded execution from the same run and feature. A failing assertion about required behavior can establish Red. A missing host Node executable blocks verification. If a Red test hook fails and the Tester calls it blocked, the workflow gives the Tester one bounded chance to repair its setup before pausing. During implementation repairs the Coder changes application code and reruns the same tests. The Tester revises tests only when the diagnosis identifies a defect in the tests or the spec changes.
 
+If the project suite fails in a test owned by an earlier completed feature, the workflow gives Tester the failing test and runner result for Green diagnosis. An implementation defect routes to the current feature's Coder with both current tests and that failing earlier test; it consumes a normal repair round. After the write, the workflow reruns current tests and the full suite. A test or harness defect in an earlier feature, an unlocated suite failure, a timeout, and a failed Chrome regression still pause for review. The regression diagnosis checkpoint preserves this evidence across provider interruptions.
+
 An absent project JavaScript module identified by the runner is routed deterministically to Coder when it matches the specified module paths (or no paths were specified). Red treats this as expected failure; Green treats it as an implementation defect. Imports outside the project, npm packages, test files, and paths conflicting with an explicitly specified module remain outside this shortcut. Other failures still use Tester diagnosis. Completion relies on Planner's criteria and Tester's executable coverage.
 
 When a test run reports SyntaxError, the executor performs up to ten seconds of `node --check` on the implicated JavaScript files. It selects the ES module parser explicitly when the loader identifies the module. If a compiler error has no source location, the fallback also checks CommonJS before assigning the error to a typeless `.js` file. A verified syntax failure in the scoped test goes straight to Tester. A verified syntax failure in an implementation file goes straight to Coder, targeting just that file during Green repair. These paths skip the model diagnosis. If syntax attribution is unavailable, the original failure is retained for diagnosis.
 
-A DOM test can only observe the implementation when the app module runs inside the JSDOM document the test asserts on. Importing app code in Node and asserting on a separate JSDOM document mounts nothing, so the tests fail no matter how correct the implementation is. At Red, after the deterministic syntax and missing-module checks, the workflow runs a static harness-viability check on the test: a test that creates a JSDOM document, imports project code in Node without bridging, and asserts on element ids no project HTML provides is routed back to Tester as a harness defect without a model diagnosis and without spending repair budget (at most two viability rewrites per feature; a third pauses the run as blocked). At Green, the same defect is one of the model diagnosis outcomes: `harness_defect` is distinct from `test_invalid` (wrong assertions) and `implementation_defect`, and routes back to Tester. The diagnosis task carries the fixed runner command and the execution environment (Node runs the import; a JSDOM document created inside a test is a separate realm) so the diagnoser can tell the cases apart.
+Tester diagnoses DOM loading defects from execution results and test source. Passing a JSDOM document or mount element directly to the application is valid. The canonical loader reports a harness-contract error when a test replaces an ES module export or calls `closeApp` without the complete loaded object. Red and Green route that error directly to Tester, without model diagnosis or a Coder repair. These contract corrections and a Red harness defect allow up to two rewrites per feature outside the regular repair budget. Other test assumptions still require diagnosis.
 
-Repair budget is per feature and global: at most two repair rounds per feature (`max_repairs_per_feature`, default 2) and at most three per run (`max_repairs`, default 3), so one bad feature cannot eat the whole run. A repair round is charged when routing returns to Tester or, in Green, to Coder. Red routing to Coder is not charged. Transient provider errors (rate limit, timeout) do not consume repair budget: the shared LLM gateway retries them up to three attempts with backoff, and a turn interrupted by a provider error resumes at the same node without re-charging.
+Repair budget is per feature and global: at most four repair rounds per feature (`max_repairs_per_feature`, default 4) and at most six per run (`max_repairs`, default 6), so one bad feature cannot eat the whole run. A repair round is charged when routing returns to Tester or, in Green, to Coder. Red routing to Coder is not charged. Transient provider errors (rate limit, timeout) do not consume repair budget: the shared LLM gateway retries them up to three attempts with backoff, and a turn interrupted by a provider error resumes at the same node without re-charging.
 
 ## Running and verifying the workflow
 
@@ -121,7 +127,7 @@ The Node regression suite uses the same per-file command as Red and Green. It
 starts a fresh process for each test file, aggregates the outcomes in one
 record, and shares one timeout budget across the suite.
 
-Each run stores role handoffs in `tasks.json`, Node and Chrome checks in `checks.json`, and routing decisions and Coordinator reports in `events.jsonl`. Scoped Node checks include the project-relative `testFile`. The `command` field identifies headless Chrome checks. A regression failure pauses the run with the check ID and failure details. After workspace changes, retry verifies the feature files and the suite again. A blocked run keeps the current feature and spec in `run.json` across backend restarts. An interrupted active run is marked failed on startup. Completed runs expose their project ZIP through the download API.
+Each run stores role handoffs in `tasks.json`, Node and Chrome checks in `checks.json`, and routing decisions and Coordinator reports in `events.jsonl`. Scoped Node checks include the project-relative `testFile`. The `command` field identifies headless Chrome checks. Regression failures outside the earlier-feature repair route pause with the check ID and failure details. After workspace changes, retry verifies the feature files and the suite again. A blocked run keeps the current feature and spec in `run.json` across backend restarts. An interrupted active run is marked failed on startup. Completed runs expose their project ZIP through the download API.
 
 For an existing project, Planner gets a single `files` inventory. Each entry has its project-relative path. Up to eight selected files also carry direct incoming references and line-numbered excerpts, prioritized by the request, entry points, and direct references. Excerpts are capped at 1,400 characters per file. The backend indexes static ES module and HTML asset references without a model call. Selector expressions in source can appear in the excerpts. Planner can use read-only `readFile` for missing context. It records existing test and source targets, relevant dependencies in `relatedFiles`, and public exports or selectors in `publicInterface`. Tester gets that contract and existing test contents. Coder gets the selected source and dependency contents and writes only the designated target. Files present before planning can be shared by earlier features using their existing interfaces. Each agent invocation has a model-call, tool-call, and consecutive-tool-error limit in `agents/runtime.py`; graph repairs have a separate limit. LangGraph publishes tasks and records submissions through the existing storage service. Both verification phases call the same execution service as the MCP `runChecks` tool.
 

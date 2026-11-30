@@ -49,22 +49,38 @@ class Tester:
     async def write_cases(self, task, *, apply_output, task_record=None):
         can_read_omissions = has_omitted_file_context(task)
         browser = (
-            " For DOM tests, load the app through test/helpers/loadApp.js "
-            "(require it relative to the test file; the workflow provisions it): "
+            " For DOM tests, use the provisioned CommonJS helper at test/helpers/loadApp.js exactly as follows: "
+            "const { loadApp, closeApp, reloadApp } = require('./helpers/loadApp.js'); "
+            "const loaded = await loadApp(); try { /* assertions on loaded.document */ } "
+            "finally { closeApp(loaded); }. Do not default-import the helper, destructure closeApp "
+            "from the loaded result, or assign to global.navigator. "
+            "Always pass the entire loaded object to closeApp, never { window } or no argument. "
             "it installs the JSDOM document as the global document before importing "
             "the app module, waits for the app to mount, and returns "
             "{dom, window, document, app} plus closeApp to restore globals. "
-            "Never import app modules in Node and assert on a separate JSDOM "
-            "document — a Node import can never mount UI into that document. "
-            "Use jsdom and the planned initializer and selectors. Use an explicit origin "
-            "for localStorage. Reset the module between independent tests and restore storage for a reload test. "
+            "If the public initializer accepts a document or mount element, pass the JSDOM "
+            "document or its element directly and assert on that same document. "
+            "Use node:test and node:assert/strict; require both from a CommonJS .test.js file. "
+            "Never use import.meta, static import, or manual module-cache reset code in this test; "
+            "the loader handles fresh app imports for each call. "
+            "Use loaded.window.Event for DOM events, never global.Event. "
+            "ES module namespace exports cannot be monkey-patched to spy on a click handler; "
+            "assert observable effects instead. Use loaded.window.localStorage, not global.localStorage. "
+            "Each loadApp call has fresh storage. For persistence across a reload, call "
+            "const reloaded = await reloadApp(loaded), which closes the old page and copies its storage; "
+            "then closeApp(reloaded) in finally. Do not close the old page again. "
+            "For the browser starter, init(mount) renders the page and returns no public API. "
+            "Call public functions as named exports on loaded.app, such as loaded.app.generatePlaylist(...); "
+            "never assume init returns a service object. "
             "Register cleanup before assertions to close windows and restore globals. Leave layout and download checks to a real browser."
             if task.get("testPackages", {}).get("jsdom") else ""
         )
         await self.runtime.execute(
             AgentRole.TESTER, self.SYSTEM_PROMPT, task,
             instructions="Tester author. Return the complete content of target.path using node:test and node:assert/strict. "
-            "Test the current feature's criteria and preserve valid existing cases. Use feature.publicInterface when provided. "
+            "Test only the current feature's criteria and preserve valid existing cases. "
+            "Do not test behavior assigned to a later feature, even if the overall spec mentions it. "
+            "Use feature.publicInterface when provided. "
             "The workflow checks browserChecks separately. Use Node tests for the remaining behavior. "
             "Do not use laterImplementationFiles, including via dynamic import or require. "
             "Register each case in this test file unconditionally. Trigger the behavior under test and "
@@ -80,8 +96,12 @@ class Tester:
             f"Tester diagnosis ({phase}). Compare runner evidence to this feature's criteria. "
             "Report test_invalid for faulty tests, incomplete setup, or tests that rely on laterImplementationFiles. "
             "Report harness_defect when the failure comes from the test's loading or setup rather than the "
-            "implementation — for example, the test imports app code in Node but asserts on a separate JSDOM "
+            "implementation. Explicitly passing the JSDOM document or mount to a renderer is valid. "
+            "For example, the test imports app code in Node but asserts on a separate JSDOM "
             "document; name the loading mechanism and which realm (Node or JSDOM) runs the import. "
+            "ES module namespace exports are not mutable spies, global.Event is not the JSDOM Event, "
+            "and separate loadApp calls do not share localStorage unless reloadApp is used. "
+            "Classify these test assumptions as test_invalid or harness_defect, not implementation_defect. "
             "Report blocked when the runner cannot support the behavior or the user must clarify. "
             "Report unknown when evidence is insufficient for a diagnosis. "
             + (
@@ -91,6 +111,13 @@ class Tester:
                 else "Report implementation_defect only when the implementation itself is wrong or incomplete."
             )
         )
+        if task.get("execution", {}).get("regression"):
+            prompt += (
+                " This is a project regression: the failed test belongs to an earlier completed feature "
+                "and passed before the current feature changed implementation files. Diagnose whether "
+                "the current implementation broke that behavior. Do not call the test invalid merely "
+                "because it belongs to an earlier feature."
+            )
         response = await self.runtime.execute(
             AgentRole.TESTER, self.SYSTEM_PROMPT, task, instructions=prompt, stage=f"Tester diagnosis ({phase})",
             schema=RedAssessment if red else GreenAssessment, task_record=task_record,

@@ -330,19 +330,29 @@ both the requested name and the real file behind any symlink.
 
 ### DOM test loading contract
 
+The browser starter imports `init` from `app.js` and calls it with the `#app`
+element. Generated app code exports `init(mount)` and renders into that mount.
+`init` is a renderer, not a service factory. Other public functions are named
+exports of the same root `app.js` module; it may re-export feature modules.
+
 DOM tests load the app through the canonical loader at
 `test/helpers/loadApp.js`, provisioned by the backend with the `jsdom` test
 package. The loader creates a JSDOM document, installs it as the global
 document, imports the app module, waits for the app to mount into `#app`, and
 returns `{dom, window, document, app}` plus `closeApp` to restore globals.
+Call `closeApp(loaded)` with the complete result. DOM events come from
+`loaded.window.Event`. Each `loadApp` call has separate `localStorage`; use
+`reloadApp(loaded)` to close a page and open a new one with its storage copied.
+Tests should verify button effects through the DOM or storage rather than
+replacing ES module exports with spies.
+The loader raises a recognizable harness-contract error when tests try to
+replace module exports or call `closeApp` without the complete loaded object.
+The workflow routes that failure directly to Tester in Red or Green, without
+using a Coder repair. It allows two such corrections per feature before
+blocking the run for review.
 The Tester receives the loader path in its task (`testLoader`); the prompt
 carries the loader API because Tester may read only test files and
-`package.json`, not the loader itself. A test must never import app modules in
-Node and assert on a separate JSDOM document: a Node import can never mount UI
-into that document, so such tests fail no matter how correct the implementation
-is. The workflow's Red-phase harness-viability check routes that pattern back
-to Tester as a `harness_defect` without spending repair budget; the same
-decision is available to model diagnosis at Green. See
+`package.json`, not the loader itself. Tests can also pass the JSDOM document or mount directly to a renderer. Tester diagnoses loading failures from the test and execution results. See
 [coordinator-tdd.md](coordinator-tdd.md) for the routing rules.
 
 ## Internal backend responsibilities

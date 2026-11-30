@@ -22,10 +22,60 @@ from scripted_gemini import structured_gemini, ScriptedGemini, fixture_prompt, p
 
 from ai_coder.main import create_app
 from ai_coder.agents.tester import Assessment, Decision, Tester as RoleTester
-from ai_coder.orchestration.tdd import TDDRun
+from ai_coder.orchestration.tdd import TDDRun, planner_feature_input
+from ai_coder.agents.planner import Feature, Plan, _validate_plan
 from ai_coder.models import RunContext
 from ai_coder.workspaces.browser_checks import BROWSER_CHECK_COMMAND
 from ai_coder.workspaces.checks import run_checks
+
+
+def test_stored_feature_uses_planner_schema_when_revising():
+    stored = planned_feature(tests=["test/genre.test.js"], implementation=["app.js"])
+    stored["browserChecks"] = {
+        "stylesheets": ["styles.css"],
+        "computedStyles": [{"selector": "#genre", "property": "display", "allowedValues": ["block"]}],
+    }
+    aligned = planner_feature_input(stored)
+    assert Feature.model_validate(aligned).to_handoff() == stored
+
+
+def test_planner_discards_unknown_context_paths_without_dropping_planned_files():
+    plan = Plan.model_validate({
+        "spec": "Build a selector page", "browserApp": True,
+        "features": [{
+            "title": "Selector", "criteria": ["Choose a genre"],
+            "checks": {"testFiles": ["test/selector.test.js"], "stylesheets": [], "computedStyles": []},
+            "implementationFiles": ["app.js"],
+            "relatedFiles": ["src/ui/genreMood.css", "styles.css"],
+        }],
+    })
+    _validate_plan(plan, limit=4, pending_count=None, existing_files=())
+    assert plan.features[0].relatedFiles == ["styles.css"]
+    assert plan.features[0].implementationFiles == ["app.js"]
+    assert plan.features[0].checks.testFiles == ["test/selector.test.js"]
+
+
+@pytest.mark.parametrize("plans_entry_page", [False, True])
+def test_planner_wires_each_new_browser_feature_through_starter_entry(plans_entry_page):
+    plan = Plan.model_validate({
+        "spec": "Build a selector page", "browserApp": True,
+        "features": [
+            {"title": title, "criteria": ["Works in the page"],
+             "checks": {"testFiles": [f"test/{name}.test.js"], "stylesheets": [], "computedStyles": []},
+             "implementationFiles": [source]}
+            for title, name, source in [
+                ("Selector", "selector", "src/ui/selector.js"),
+                ("Integration", "integration", "src/app.js"),
+            ]
+        ],
+    })
+    if plans_entry_page:
+        plan.features[-1].implementationFiles.append("index.html")
+    _validate_plan(plan, limit=4, pending_count=None, existing_files=())
+    assert [feature.implementationFiles for feature in plan.features] == [
+        ["src/ui/selector.js", "app.js"],
+        ["src/app.js", "index.html"] if plans_entry_page else ["src/app.js", "app.js"],
+    ]
 
 
 def test_green_missing_implementation_returns_to_coder():
@@ -50,6 +100,45 @@ def test_harness_defect_returns_to_tester(phase):
     route, corrected = TDDRun.route_assessment(assessment, state, phase)
     assert route == "tests"
     assert corrected.decision == Decision.HARNESS_DEFECT
+
+
+@pytest.mark.parametrize("phase", ["Red", "Green"])
+def test_loader_contract_failure_routes_to_tester_without_coder_budget(settings, monkeypatch, phase):
+    from ai_coder.workspaces.browser import TEST_HARNESS_CONTRACT_MARKER
+
+    class Storage:
+        run = SimpleNamespace(provider="groq", repair_count=0)
+
+        def get_run(self, *_):
+            return self.run
+
+        def append_event(self, *_args, **_kwargs):
+            pass
+
+        def update_run(self, _context, **changes):
+            raise AssertionError(f"Harness correction spent Coder budget: {changes}")
+
+    async def no_model(*_args, **_kwargs):
+        raise AssertionError("A known loader contract error should not need model diagnosis")
+
+    monkeypatch.setattr("ai_coder.agents.tester.Tester.assess_execution", no_model)
+    storage = Storage()
+    runner = TDDRun(storage, None, settings, RunContext("ws", "run"))
+    state = {
+        "spec": "Save playlists", "index": 0,
+        "features": [{"title": "Save", "criteria": ["Save playlists"], "implementationFiles": ["app.js"]}],
+        "execution": {
+            "id": 1, "testFile": "test/save.test.js", "command": "node --test test/save.test.js",
+            "outcome": "failed", "exitCode": 1, "failed": 1, "timedOut": False,
+            "log": f"TypeError: {TEST_HARNESS_CONTRACT_MARKER}: ES module exports cannot be replaced",
+        },
+    }
+    for attempt in range(3):
+        result = asyncio.run(runner.assess(state, phase))
+        assert result["assessment"]["decision"] == ("test_invalid" if attempt < 2 else "blocked")
+        assert result["route"] == ("tests" if attempt < 2 else "pause")
+        assert storage.run.repair_count == 0
+        state["viability_repairs"] = result.get("viability_repairs", state.get("viability_repairs"))
 
 
 def test_truncated_implementation_repairs_code_without_reauthoring_tests(settings, monkeypatch):
@@ -716,6 +805,53 @@ def test_project_regression_blocks_without_feature_repair_and_rechecks_on_resume
         assert provider.implementations == int(edit == "missing_module")
 
 
+def test_prior_feature_regression_routes_to_coder_with_failed_test(settings, monkeypatch):
+    from ai_coder.models import AgentRole
+    from ai_coder.mcp.tools.files import FileTools
+    from ai_coder.mcp.tools.scope import ToolScope
+
+    storage = create_app(settings).state.storage
+    ws = storage.create_workspace("Regression repair")
+    run = storage.create_run(ws.id, "Preserve addition while adding multiplication", [])
+    ctx = RunContext(ws.id, run.id)
+    project = storage.project_dir(ctx)
+    (project / "math.cjs").write_text("exports.add = () => 0; exports.multiply = (a, b) => a * b;")
+    (project / "prior.test.js").write_text(
+        "const test = require('node:test'); const assert = require('node:assert/strict'); "
+        "test('addition survives', () => assert.equal(require('./math.cjs').add(1, 2), 3));"
+    )
+    (project / "current.test.js").write_text(
+        "const test = require('node:test'); const assert = require('node:assert/strict'); "
+        "test('multiplication works', () => assert.equal(require('./math.cjs').multiply(2, 3), 6));"
+    )
+    features = [
+        planned_feature("Addition", ["Add numbers"], tests=["prior.test.js"], implementation=["math.cjs"]),
+        planned_feature("Multiplication", ["Multiply numbers"], tests=["current.test.js"], implementation=["math.cjs"]),
+    ]
+    seen = []
+
+    async def diagnose(_self, task, phase, **_kwargs):
+        seen.append((task, phase))
+        return Assessment(decision=Decision.IMPLEMENTATION_DEFECT, reason="Current code broke addition.")
+
+    monkeypatch.setattr("ai_coder.agents.tester.Tester.assess_execution", diagnose)
+    workflow = TDDRun(storage, None, settings, ctx)
+    state = {"spec": "Preserve addition and add multiplication", "features": features,
+             "index": 1, "phase": "Green", "resume_node": ""}
+    command = asyncio.run(workflow.verify(state))
+    assert command.goto == "code"
+    assert command.update["execution"]["testFile"] == "prior.test.js"
+    assert command.update["execution"]["regression"] is True
+    assert seen[0][1] == "Green" and seen[0][0]["test"]["path"] == "prior.test.js"
+    assert storage.get_run(ws.id, run.id).repair_count == 1
+    coder_state = {**state, **command.update}
+    files = FileTools(ToolScope(storage, ctx, AgentRole.CODER))
+    handoff = workflow.file_input(coder_state, files, features[1], "math.cjs")
+    assert [test["path"] for test in handoff["tests"]] == ["current.test.js", "prior.test.js"]
+    assert handoff["execution"]["regression"] is True
+    assert TDDRun.resume_at({"resume_node": "regression_diagnose"}) == "verify"
+
+
 def test_node_exit_timeout_releases_next_run_in_workspace(settings, tmp_path, monkeypatch):
     real_node = shutil.which("node")
     if not real_node:
@@ -790,11 +926,14 @@ LOADER_DOM_TEST = (
     "  } finally {\n"
     "    closeApp(loaded);\n"
     "  }\n"
+    "  const reloaded = await loadApp({ module: 'app.js' });\n"
+    "  try { assert.ok(reloaded.document.querySelector('#genre-select')); }\n"
+    "  finally { closeApp(reloaded); }\n"
     "});\n"
 )
 
 GENRE_APP_JS = (
-    "export function init(root) {\n"
+    "function init(root) {\n"
     "  const select = document.createElement('select');\n"
     "  select.id = 'genre-select';\n"
     "  const option = document.createElement('option');\n"
@@ -812,7 +951,7 @@ GENRE_APP_JS = (
 def test_dom_test_harness_viability_routes_to_tester_without_budget(settings, monkeypatch, browser_test_install):
     """The exact failure from the 2026-11-29 run: a Node import plus a
     separate JSDOM document. The viability check sends it back to Tester
-    without a model diagnosis and without spending repair budget; the
+    after diagnosis without spending repair budget; the
     rewritten loader-based test then drives the feature to completion.
 
     The npm install is stubbed (as in other graph tests) and jsdom is
@@ -840,9 +979,15 @@ def test_dom_test_harness_viability_routes_to_tester_without_budget(settings, mo
             author_tasks.append(task)
             assert task.get("testLoader") == "test/helpers/loadApp.js"
             assert "test/helpers/loadApp.js" in prompt
+            assert "reloadApp(loaded)" in prompt
+            assert "ES module namespace exports cannot be monkey-patched" in prompt
+            assert "init(mount) renders the page and returns no public API" in prompt
+            assert "Do not test behavior assigned to a later feature" in prompt
             part.text = json.dumps({"content": BAD_DOM_TEST if len(author_tasks) == 1 else LOADER_DOM_TEST})
         elif prompt.startswith("Tester diagnosis"):
             diagnoses.append(prompt)
+            if len(diagnoses) == 1:
+                part.text = json.dumps({"decision": "harness_defect", "reason": "The import never receives the JSDOM document."})
         elif prompt.startswith("Coder."):
             part.text = json.dumps({"content": GENRE_APP_JS})
         return response
@@ -868,7 +1013,7 @@ def test_dom_test_harness_viability_routes_to_tester_without_budget(settings, mo
         assert result.status == "completed", result.error
         assert result.repair_count == 0
         assert len(author_tasks) == 2
-        assert len(diagnoses) == 1  # Only the viable Red failure needed a model diagnosis.
+        assert len(diagnoses) == 2
         checks = storage.list_check_executions(RunContext(ws, run.id))
         assert [c.outcome for c in checks] == ["failed", "failed", "passed", "passed"]
         assert [c.test_file for c in checks] == ["test/genre.test.js"] * 3 + [None]
@@ -911,8 +1056,8 @@ def test_model_harness_defect_routes_to_tester(settings, monkeypatch):
 
 
 def test_per_feature_repair_budget_blocks_before_global_cap(settings, monkeypatch):
-    """One bad feature stops at its own budget (2) while the global budget
-    (3) still has room, so later features are not starved."""
+    """One bad feature stops at its own budget (4) while the global budget
+    (6) still has room, so later features are not starved."""
     provider = ScriptedGemini()
 
     def generate(**kwargs):
@@ -931,8 +1076,8 @@ def test_per_feature_repair_budget_blocks_before_global_cap(settings, monkeypatc
         result = app.state.storage.get_run(ws, run.id)
         assert result.status == "blocked"
         assert "Repair budget exhausted" in result.error
-        assert result.repair_count == 2
-        assert result.feature_repair_counts == {0: 2}
+        assert result.repair_count == 4
+        assert result.feature_repair_counts == {0: 4}
 
 
 def test_provider_timeout_during_coder_turn_does_not_consume_repair_budget(settings, monkeypatch):
