@@ -271,10 +271,7 @@ def test_download_returns_zip_with_project_and_instructions(client, storage, fin
     response = client.get(url(finished_run, "/download"))
     assert response.status_code == 200
     assert response.headers["content-type"] == "application/zip"
-    assert (
-        response.headers["content-disposition"]
-        == f'attachment; filename="{finished_run.run_id}.zip"'
-    )
+    assert response.headers["content-disposition"] == 'attachment; filename="Demo.zip"'
     archive = zipfile.ZipFile(io.BytesIO(response.content))
     assert sorted(archive.namelist()) == [
         "RUNNING.md",
@@ -286,6 +283,19 @@ def test_download_returns_zip_with_project_and_instructions(client, storage, fin
     assert archive.read("playlist.js") == (project / "playlist.js").read_bytes()
     instructions = archive.read("RUNNING.md").decode("utf-8")
     assert "node --test" in instructions and "index.html" in instructions
+
+
+def test_download_encodes_unicode_workspace_names_and_replaces_path_separators(client, storage):
+    workspace = storage.create_workspace("混音 / Demo")
+    run = storage.create_run(workspace.id, "Download", [])
+    context = RunContext(workspace.id, run.id)
+    storage.package_run(context)
+    storage.update_run(context, status="completed")
+
+    response = client.get(url(context, "/download"))
+
+    assert response.status_code == 200
+    assert response.headers["content-disposition"] == "attachment; filename*=utf-8''%E6%B7%B7%E9%9F%B3%20_%20Demo.zip"
 
 
 def test_project_running_md_is_not_overwritten(client, storage, finished_run):

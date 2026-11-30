@@ -99,11 +99,11 @@ export function createWorkspaceSidebar(
         download.onclick = async () => {
           download.disabled = true;
           try {
-            const archive = await api.download({ workspaceId: workspace.id, runId });
-            const url = URL.createObjectURL(archive);
+            const { blob, filename } = await api.download({ workspaceId: workspace.id, runId });
+            const url = URL.createObjectURL(blob);
             const link = document.createElement("a");
             link.href = url;
-            link.download = `${runId}.zip`;
+            link.download = filename ?? `${workspace.name}.zip`;
             document.body.append(link);
             link.click();
             link.remove();

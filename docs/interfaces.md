@@ -146,7 +146,7 @@ must URL-encode path segments. Error bodies always use:
 | `GET …/events?after=0` | Nonnegative integer event cursor | `{events: RunEvent[], nextCursor: number}`, 200 |
 | `GET …/files` | — | `ArtifactFile[]`, 200 |
 | `GET …/file?path=…` | URL-encoded project-relative file path | `FileContent`, 200 |
-| `GET …/download` | — | ZIP bytes, `Content-Type: application/zip`, attachment filename, 200 |
+| `GET …/download` | — | ZIP bytes, `Content-Type: application/zip`, workspace name as the attachment filename with a `.zip` extension, 200 |
 
 All suffixes above are relative to `/api`; `…` retains the workspace/run scope
 shown in the route inventory. Request bodies use `Content-Type: application/json`.

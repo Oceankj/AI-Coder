@@ -12,10 +12,12 @@ and download. The chat Coordinator starts runs.
 """
 from __future__ import annotations
 
+import re
 from pathlib import Path
 from typing import Any
 
 from fastapi import APIRouter, Request, Response
+from fastapi.responses import FileResponse
 
 from ai_coder.api.errors import ApiError, invalid_input, not_found
 from ai_coder.api.schemas import (
@@ -278,12 +280,14 @@ async def download(request: Request, workspace_id: str, run_id: str) -> Response
     if run.status != "completed":
         raise ApiError(409, "NOT_READY", "Run is not complete yet.")
     storage = storage_of(request)
+    workspace = storage.get_workspace(workspace_id)
     context = RunContext(workspace_id, run_id)
     zip_path = storage.package_path(context)
-    if not zip_path.is_file():
+    if workspace is None or not zip_path.is_file():
         raise not_found()
-    return Response(
-        content=zip_path.read_bytes(),
+    name = re.sub(r'[\x00-\x1f\x7f<>:"/\\|?*]+', "_", workspace.name).strip(" .")
+    return FileResponse(
+        zip_path,
         media_type="application/zip",
-        headers={"Content-Disposition": f'attachment; filename="{run_id}.zip"'},
+        filename=f"{name or 'workspace'}.zip",
     )

@@ -365,7 +365,7 @@ test("completed workspace downloads its generated ZIP", async ({ page }) => {
   await expect(button).toBeVisible();
   const download = page.waitForEvent("download");
   await button.click();
-  expect((await download).suggestedFilename()).toBe("run-1.zip");
+  expect((await download).suggestedFilename()).toBe("playlist-mixer.zip");
 });
 
 test("file preview closes on backdrop clicks and keeps content clicks open", async ({

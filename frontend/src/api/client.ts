@@ -102,8 +102,15 @@ export function createApiClient(baseUrl = "/api") {
         `${workspacePath(workspaceId)}/file?${new URLSearchParams({ path })}`,
         signal,
       ),
-    download: async (context: RunContext, signal?: AbortSignal) =>
-      (await request(`${runPath(context)}/download`, signal)).blob(),
+    download: async (context: RunContext, signal?: AbortSignal) => {
+      const response = await request(`${runPath(context)}/download`, signal);
+      const disposition = response.headers.get("Content-Disposition") ?? "";
+      const encodedName = /;\s*filename\*=utf-8''([^;]+)/i.exec(disposition)?.[1];
+      const filename = encodedName
+        ? decodeURIComponent(encodedName)
+        : /;\s*filename="([^"]+)"/i.exec(disposition)?.[1];
+      return { blob: await response.blob(), filename };
+    },
   };
 }
 export const api = createApiClient(
