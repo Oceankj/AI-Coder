@@ -39,6 +39,19 @@ def test_green_missing_implementation_returns_to_coder():
     assert corrected.decision == Decision.IMPLEMENTATION_DEFECT
 
 
+@pytest.mark.parametrize("phase", ["Red", "Green"])
+def test_harness_defect_returns_to_tester(phase):
+    """A harness defect is the Tester's to fix, in either phase."""
+    state = {"execution": {"id": 2, "outcome": "failed", "failed": 1, "timedOut": False}}
+    assessment = Assessment(
+        decision=Decision.HARNESS_DEFECT,
+        reason="The test imports app.js in Node but asserts on a separate JSDOM document.",
+    )
+    route, corrected = TDDRun.route_assessment(assessment, state, phase)
+    assert route == "tests"
+    assert corrected.decision == Decision.HARNESS_DEFECT
+
+
 def test_truncated_implementation_repairs_code_without_reauthoring_tests(settings, monkeypatch):
     provider = ScriptedGemini()
     provider.spec["features"] = [planned_feature(implementation=["add.cjs", "styles.css"])]
@@ -382,7 +395,7 @@ def test_red_blocker_gets_one_test_harness_repair_before_pausing(monkeypatch):
 
     monkeypatch.setattr("ai_coder.agents.tester.Tester.assess_execution", blocked)
     storage = Storage()
-    runner = TDDRun(storage, None, SimpleNamespace(max_repairs=3), RunContext("ws", "run"))
+    runner = TDDRun(storage, None, SimpleNamespace(max_repairs=3, max_repairs_per_feature=2), RunContext("ws", "run"))
     state = {
         "spec": "Persist tasks", "index": 0,
         "features": [{"title": "Load tasks", "criteria": ["Show saved tasks"]}],
@@ -748,3 +761,215 @@ def test_missing_module_uses_importer_and_current_feature_targets(settings):
     for module, expected in [("add.cjs", "src/add.cjs"), ("other.cjs", None)]:
         state["execution"]["log"] = f"Cannot find module './{module}'\nRequire stack:\n- {root}/src/shared.cjs"
         assert workflow.missing_implementation(state) == expected
+
+
+# --- Harness defects, viability checks, and per-feature repair budgets --------
+
+BAD_DOM_TEST = (
+    "const test = require('node:test');\n"
+    "const assert = require('node:assert/strict');\n"
+    "const { JSDOM } = require('jsdom');\n"
+    "const path = require('node:path');\n"
+    "test('genre select exists', async () => {\n"
+    "  const dom = new JSDOM('<!doctype html><body><main id=\"app\"></main></body>', { url: 'http://localhost/' });\n"
+    "  const appPath = path.join(__dirname, '..', 'app.js');\n"
+    "  await import(`file://${appPath}`);\n"
+    "  const select = dom.window.document.querySelector('#genre-select');\n"
+    "  assert.ok(select, '#genre-select element should exist');\n"
+    "});\n"
+)
+
+LOADER_DOM_TEST = (
+    "const test = require('node:test');\n"
+    "const assert = require('node:assert/strict');\n"
+    "const { loadApp, closeApp } = require('./helpers/loadApp.js');\n"
+    "test('genre select exists', async () => {\n"
+    "  const loaded = await loadApp({ module: 'app.js' });\n"
+    "  try {\n"
+    "    assert.ok(loaded.document.querySelector('#genre-select'), '#genre-select element should exist');\n"
+    "  } finally {\n"
+    "    closeApp(loaded);\n"
+    "  }\n"
+    "});\n"
+)
+
+GENRE_APP_JS = (
+    "export function init(root) {\n"
+    "  const select = document.createElement('select');\n"
+    "  select.id = 'genre-select';\n"
+    "  const option = document.createElement('option');\n"
+    "  option.value = 'rock';\n"
+    "  option.textContent = 'Rock';\n"
+    "  select.append(option);\n"
+    "  root.append(select);\n"
+    "}\n"
+    "if (typeof document !== 'undefined' && document.getElementById('app')) {\n"
+    "  init(document.getElementById('app'));\n"
+    "}\n"
+)
+
+
+def test_dom_test_harness_viability_routes_to_tester_without_budget(settings, monkeypatch, browser_test_install):
+    """The exact failure from the 2026-11-29 run: a Node import plus a
+    separate JSDOM document. The viability check sends it back to Tester
+    without a model diagnosis and without spending repair budget; the
+    rewritten loader-based test then drives the feature to completion.
+
+    The npm install is stubbed (as in other graph tests) and jsdom is
+    installed into the project up front, so the Node tests still execute
+    against the real jsdom package."""
+    import subprocess
+
+    from ai_coder.workspaces.browser import TEST_LOADER_CONTENT
+
+    provider = ScriptedGemini()
+    provider.spec["features"] = [planned_feature(
+        "Genre and Mood Selection UI", ["Selecting a genre shows matching moods"],
+        tests=["test/genre.test.js"], implementation=["app.js"],
+    )]
+    provider.spec["spec"] = "Build a genre and mood selector page."
+    author_tasks = []
+    diagnoses = []
+
+    def generate(**kwargs):
+        response = provider(**kwargs)
+        prompt = fixture_prompt(**kwargs)
+        part = response.candidates[0].content.parts[0]
+        if prompt.startswith("Tester author."):
+            task = json.loads(kwargs["contents"][0].parts[0].text)
+            author_tasks.append(task)
+            assert task.get("testLoader") == "test/helpers/loadApp.js"
+            assert "test/helpers/loadApp.js" in prompt
+            part.text = json.dumps({"content": BAD_DOM_TEST if len(author_tasks) == 1 else LOADER_DOM_TEST})
+        elif prompt.startswith("Tester diagnosis"):
+            diagnoses.append(prompt)
+        elif prompt.startswith("Coder."):
+            part.text = json.dumps({"content": GENRE_APP_JS})
+        return response
+
+    monkeypatch.setattr(AsyncModels, "generate_content", AsyncMock(side_effect=structured_gemini(generate)))
+    app = create_app(replace(settings, gemini_api_key="<redacted>"))
+    with TestClient(app) as client:
+        storage = app.state.storage
+        ws = storage.create_workspace("DOM harness viability").id
+        project = storage.workspace_dir(ws) / "project"
+        (project / "index.html").write_text(
+            '<!doctype html><html><body><main id="app"></main>'
+            '<script type="module" src="./app.js"></script></body></html>', encoding="utf-8",
+        )
+        (project / "app.js").write_text("// Application entry point.\nexport {};\n", encoding="utf-8")
+        subprocess.run(
+            ["npm", "install", "--no-save", "--ignore-scripts", "--no-audit", "--no-fund", "jsdom@27.4.0"],
+            cwd=project, check=True, capture_output=True, timeout=120,
+        )
+        run = client.portal.call(app.state.runs.start, ws, "Build a genre selector", [])
+        client.portal.call(app.state.scheduler.wait_idle)
+        result = storage.get_run(ws, run.id)
+        assert result.status == "completed", result.error
+        assert result.repair_count == 0
+        assert len(author_tasks) == 2
+        assert len(diagnoses) == 1  # Only the viable Red failure needed a model diagnosis.
+        checks = storage.list_check_executions(RunContext(ws, run.id))
+        assert [c.outcome for c in checks] == ["failed", "failed", "passed", "passed"]
+        assert [c.test_file for c in checks] == ["test/genre.test.js"] * 3 + [None]
+        assert (project / "test/helpers/loadApp.js").read_text(encoding="utf-8") == TEST_LOADER_CONTENT
+
+
+def test_model_harness_defect_routes_to_tester(settings, monkeypatch):
+    """A model diagnosis of harness_defect at Green goes back to Tester,
+    and the rewrite task carries that decision."""
+    provider = ScriptedGemini()
+    author_tasks = []
+    diagnoses = 0
+
+    def generate(**kwargs):
+        nonlocal diagnoses
+        response = provider(**kwargs)
+        prompt = fixture_prompt(**kwargs)
+        if prompt.startswith("Tester author."):
+            author_tasks.append(json.loads(kwargs["contents"][0].parts[0].text))
+        elif prompt.startswith("Tester diagnosis"):
+            diagnoses += 1
+            if diagnoses == 1:
+                response.candidates[0].content.parts[0].text = json.dumps({
+                    "decision": "harness_defect",
+                    "reason": "The test imports add.cjs in Node but asserts on a separate JSDOM document.",
+                })
+        return response
+
+    monkeypatch.setattr(AsyncModels, "generate_content", AsyncMock(side_effect=structured_gemini(generate)))
+    app = create_app(replace(settings, gemini_api_key="<redacted>"))
+    with TestClient(app) as client:
+        ws = client.post("/api/workspaces", json={"name": "Harness defect routing"}).json()["id"]
+        run = client.portal.call(app.state.runs.start, ws, "Build an adder", [])
+        client.portal.call(app.state.scheduler.wait_idle)
+        result = app.state.storage.get_run(ws, run.id)
+        assert result.status == "completed", result.error
+        assert result.repair_count == 1
+        assert len(author_tasks) == 2
+        assert author_tasks[1]["assessment"]["decision"] == "harness_defect"
+
+
+def test_per_feature_repair_budget_blocks_before_global_cap(settings, monkeypatch):
+    """One bad feature stops at its own budget (2) while the global budget
+    (3) still has room, so later features are not starved."""
+    provider = ScriptedGemini()
+
+    def generate(**kwargs):
+        response = provider(**kwargs)
+        if fixture_prompt(**kwargs).startswith("Coder."):
+            response.candidates[0].content.parts[0].text = json.dumps(
+                {"content": "exports.add = (a, b) => 0;\n"})
+        return response
+
+    monkeypatch.setattr(AsyncModels, "generate_content", AsyncMock(side_effect=structured_gemini(generate)))
+    app = create_app(replace(settings, gemini_api_key="<redacted>"))
+    with TestClient(app) as client:
+        ws = client.post("/api/workspaces", json={"name": "Per-feature budget"}).json()["id"]
+        run = client.portal.call(app.state.runs.start, ws, "Build an adder", [])
+        client.portal.call(app.state.scheduler.wait_idle)
+        result = app.state.storage.get_run(ws, run.id)
+        assert result.status == "blocked"
+        assert "Repair budget exhausted" in result.error
+        assert result.repair_count == 2
+        assert result.feature_repair_counts == {0: 2}
+
+
+def test_provider_timeout_during_coder_turn_does_not_consume_repair_budget(settings, monkeypatch):
+    """A provider timeout interrupts the Coder turn; the run pauses with the
+    Coder as the resume node and no repair spent. Resuming retries the same
+    turn and completes without ever charging the budget."""
+    from ai_coder.llm.errors import LLMError
+
+    provider = ScriptedGemini()
+    fail_coder = True
+
+    def generate(**kwargs):
+        if fixture_prompt(**kwargs).startswith("Coder."):
+            if fail_coder:
+                raise LLMError(504, "GEMINI_TIMEOUT", "Gemini took too long to respond.")
+            response = provider(**kwargs)
+            response.candidates[0].content.parts[0].text = json.dumps(
+                {"content": "exports.add = (a, b) => a + b;\n"})
+            return response
+        return provider(**kwargs)
+
+    monkeypatch.setattr(AsyncModels, "generate_content", AsyncMock(side_effect=structured_gemini(generate)))
+    app = create_app(replace(settings, gemini_api_key="<redacted>"))
+    with TestClient(app) as client:
+        storage = app.state.storage
+        ws = client.post("/api/workspaces", json={"name": "Provider timeout resume"}).json()["id"]
+        run = client.portal.call(app.state.runs.start, ws, "Build an adder", [])
+        client.portal.call(app.state.scheduler.wait_idle)
+        result = storage.get_run(ws, run.id)
+        assert result.status == "blocked"
+        assert result.continuation["resume_node"] == "code"
+        assert result.repair_count == 0
+        assert result.feature_repair_counts == {}
+
+        fail_coder = False
+        client.portal.call(app.state.runs.resume, RunContext(ws, run.id), "Continue")
+        client.portal.call(app.state.scheduler.wait_idle)
+        result = storage.get_run(ws, run.id)
+        assert result.status == "completed", result.error
+        assert result.repair_count == 0

@@ -113,10 +113,14 @@ class RunRecord(CamelModel):
     active_role: AgentRole | None = None
     error: str | None = None
     checks: Checks = Field(default_factory=Checks)
-    # Repair rounds used so far, across all features (the budget is shared).
+    # Repair rounds used so far, across all features (the global budget).
     coordinator_report: str | None = Field(default=None, exclude_if=lambda value: value is None)
     continuation: dict | None = Field(default=None, exclude_if=lambda value: value is None)
     repair_count: int = 0
+    # Repair rounds used per feature (key: feature index), bounded by
+    # max_repairs_per_feature so one bad feature cannot eat the whole run.
+    # Omitted from run.json while empty so existing snapshots stay identical.
+    feature_repair_counts: dict[int, int] = Field(default_factory=dict, exclude_if=lambda value: not value)
     provider: Provider = Provider.GEMINI
     input: RunInput
 

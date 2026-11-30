@@ -224,6 +224,9 @@ def test_chat_and_agent_share_gateway_provider_and_call_records(client, settings
 
 
 def test_agent_provider_failure_is_logged_without_http(client, settings, monkeypatch):
+    # The gateway retries a transient rate limit (3 attempts); the failure
+    # is still logged once per attempt without leaking provider details.
+    monkeypatch.setattr("ai_coder.llm.gateway.GATEWAY_RETRY_BACKOFF_SECONDS", (0.0, 0.0))
     generate = fake_google(monkeypatch, error=errors.APIError(429, {"error": {"code": 429, "message": "private-provider-detail"}}))
     client.app.state.llm.set_api_key(Provider.GEMINI, "test-key")
     with pytest.raises(LLMError) as caught:
@@ -232,7 +235,7 @@ def test_agent_provider_failure_is_logged_without_http(client, settings, monkeyp
             context=RunContext("workspace-test", "run-test"), role=AgentRole.PLANNER,
         ))
     assert caught.value.code == "GEMINI_RATE_LIMIT"
-    assert generate.await_count == 1
+    assert generate.await_count == 3
     record = json.loads(settings.llm_record_path.read_text().splitlines()[-1])
     assert record["event"] == "failed" and record["caller"] == "agent"
     assert record["providerStatus"] == 429

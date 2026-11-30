@@ -21,9 +21,9 @@ from ai_coder.llm.errors import LLMError
 from ai_coder.models import RUN_STOP_REQUESTED, AgentRole, TaskFeature
 from ai_coder.mcp.tools.files import FileTools
 from ai_coder.mcp.tools.scope import ToolScope
-from ai_coder.workspaces.browser import BROWSER_STARTER_FILES, seed_browser_project
+from ai_coder.workspaces.browser import BROWSER_STARTER_FILES, TEST_LOADER_PATH, seed_browser_project, seed_test_loader
 from ai_coder.workspaces.browser_checks import BROWSER_CHECK_COMMAND, BrowserChecks, run_browser_checks
-from ai_coder.workspaces.checks import IMPORT_SCOPE_CHECK, SYNTAX_FAILURE, run_checks
+from ai_coder.workspaces.checks import IMPORT_SCOPE_CHECK, SYNTAX_FAILURE, check_test_harness_viability, run_checks
 from ai_coder.workspaces.environment import (
     BROWSER_TEST_PACKAGES, PackageInstallError, PackageRequested, missing_npm_package, install_approved_packages,
 )
@@ -35,6 +35,20 @@ Phase = Literal["Red", "Green"]
 # Each feature or repair may visit several graph nodes; leave room for routing and reporting.
 GRAPH_STEPS_PER_FEATURE_OR_REPAIR = 12
 MAX_FILE_CONTEXT_CHARS = 18_000
+# A test-harness viability failure routes back to Tester without spending
+# repair budget; cap those rewrites per feature so a broken harness cannot
+# loop the graph forever.
+MAX_VIABILITY_REPAIRS_PER_FEATURE = 2
+# What the diagnoser needs to tell a harness defect from an implementation
+# defect: the fixed runner command, and which realm (Node or JSDOM) runs the
+# import. The runner executes test files in Node; a JSDOM document created
+# inside a test is a separate realm.
+DIAGNOSIS_HARNESS_CONTEXT = (
+    "The runner executes test files in Node.js with the fixed command in execution.command. "
+    "A JSDOM document created inside a test is a separate realm: code imported with import() or "
+    "require() in the test runs in Node, not inside the JSDOM window, unless the test installs "
+    "the JSDOM document as the global document or loads the module through test/helpers/loadApp.js."
+)
 
 
 class State(TypedDict, total=False):
@@ -49,6 +63,7 @@ class State(TypedDict, total=False):
     file_index: int
     browser_starter: bool
     existing_files: list[str]
+    viability_repairs: dict
 
 
 def needs_file_plan(features):
@@ -160,6 +175,11 @@ class TDDRun:
                 test_packages=packages, timeout_seconds=self.settings.setup_timeout_seconds,
             )
             self.test_packages = {name: approved.get(name, version) for name, version in packages.items()}
+            try:
+                seed_test_loader(self.storage.project_dir(self.ctx))
+            except (OSError, ValueError) as error:
+                reason = str(error) if isinstance(error, ValueError) else "Could not create the DOM test loader."
+                raise WorkflowBlock(reason) from error
 
     async def write_tests(self, state):
         if state.get("browser_starter"):
@@ -243,7 +263,7 @@ class TDDRun:
         decision = assessment.decision
         if decision in (Decision.BLOCKED, Decision.UNKNOWN):
             return "pause", assessment
-        if decision == Decision.TEST_INVALID:
+        if decision in (Decision.TEST_INVALID, Decision.HARNESS_DEFECT):
             return "tests", assessment
         if phase == "Red" and decision == Decision.ALREADY_PASSING and TDDRun.passed(state):
             return "advance", assessment
@@ -306,6 +326,7 @@ class TDDRun:
         if not browser_check and not syntax and check["outcome"] == "failed" and not check["timedOut"]:
             missing = self.missing_implementation(state)
         diagnosis_role = None
+        viability_repair = False
         if browser_check:
             reason = check["log"]
             paths = state["features"][state["index"]]["implementationFiles"]
@@ -349,20 +370,35 @@ class TDDRun:
                 reason=f"The required implementation module {missing} has not been created.",
             )
         else:
-            diagnosis_role = AgentRole.TESTER
             task = {**self.feature_input(state), "execution": check, "clarification": state.get("clarification")}
             if unavailable := self.upcoming_implementation_files(state):
                 task["laterImplementationFiles"] = sorted(unavailable)
+            task["harness"] = DIAGNOSIS_HARNESS_CONTEXT
+            test_content = None
             if path := check.get("testFile"):
                 files = FileTools(ToolScope(self.storage, self.ctx, AgentRole.TESTER))
-                content = files.read_file(path)
-                task["test"] = {"path": path, "content": content[:MAX_FILE_CONTEXT_CHARS]}
-                if len(content) > MAX_FILE_CONTEXT_CHARS:
+                test_content = files.read_file(path)
+                task["test"] = {"path": path, "content": test_content[:MAX_FILE_CONTEXT_CHARS]}
+                if len(test_content) > MAX_FILE_CONTEXT_CHARS:
                     task["test"]["truncated"] = True
-            assessment = await Tester(self.runtime).assess_execution(
-                task,
-                phase=phase, task_record=self.task_record(state),
-            )
+            if phase == "Red" and test_content is not None:
+                # Deterministic harness-viability check: a test that cannot
+                # observe the implementation goes back to Tester without a
+                # model diagnosis and without spending repair budget.
+                viability = check_test_harness_viability(
+                    test_content, test_path=check["testFile"],
+                    project_dir=self.storage.project_dir(self.ctx),
+                    project_files=[file.path for file in self.storage.list_project_files(self.ctx)],
+                )
+                if viability is not None:
+                    assessment = Assessment(decision=Decision.HARNESS_DEFECT, reason=viability)
+                    viability_repair = True
+            if not viability_repair:
+                diagnosis_role = AgentRole.TESTER
+                assessment = await Tester(self.runtime).assess_execution(
+                    task,
+                    phase=phase, task_record=self.task_record(state),
+                )
         route, assessment = self.route_assessment(assessment, state, phase)
         # A failed test hook can be an incomplete test setup. Give the Tester
         # one chance to repair it; an ordinary requirement blocker still pauses.
@@ -373,22 +409,47 @@ class TDDRun:
                 and "failureType: 'hookFailed'" in state["execution"].get("log", "")
                 and self.run_record().repair_count == 0):
             route = "tests"
-        if route == "tests" or (route == "code" and phase == "Green"):
-            used = self.run_record().repair_count
-            if used >= self.settings.max_repairs:
+        viability_update = None
+        if viability_repair:
+            # A harness defect found by the deterministic viability check goes
+            # back to Tester without spending repair budget: the Tester is
+            # fixing its own loading, not the implementation. Cap rewrites per
+            # feature so a harness that cannot be made viable pauses the run.
+            counts = dict(state.get("viability_repairs") or {})
+            used = counts.get(state["index"], 0)
+            if route == "tests" and used >= MAX_VIABILITY_REPAIRS_PER_FEATURE:
+                route = "pause"
+                assessment = Assessment(
+                    decision=Decision.BLOCKED,
+                    reason=f"Test harness could not be made viable after {MAX_VIABILITY_REPAIRS_PER_FEATURE} attempts. " + assessment.reason,
+                )
+            elif route == "tests":
+                counts[state["index"]] = used + 1
+                viability_update = counts
+        elif route == "tests" or (route == "code" and phase == "Green"):
+            record = self.run_record()
+            used = record.repair_count
+            # Legacy run records (and test doubles) may predate the field.
+            feature_counts = getattr(record, "feature_repair_counts", None) or {}
+            used_feature = feature_counts.get(state["index"], 0)
+            if used >= self.settings.max_repairs or used_feature >= self.settings.max_repairs_per_feature:
                 route = "pause"
                 assessment = Assessment(
                     decision=Decision.BLOCKED, reason="Repair budget exhausted. " + assessment.reason
                 )
             else:
-                self.storage.update_run(self.ctx, repair_count=used + 1)
+                feature_counts = {**feature_counts, state["index"]: used_feature + 1}
+                self.storage.update_run(self.ctx, repair_count=used + 1, feature_repair_counts=feature_counts)
         self.storage.append_event(
             self.ctx,
             "diagnosis",
             f"Execution {state['execution']['id']}: {assessment.decision.value} — {assessment.reason}",
             role=diagnosis_role,
         )
-        return {"assessment": assessment.model_dump(mode="json"), "route": route}
+        result = {"assessment": assessment.model_dump(mode="json"), "route": route}
+        if viability_update is not None:
+            result["viability_repairs"] = viability_update
+        return result
 
     @staticmethod
     def passed(state):
@@ -405,7 +466,7 @@ class TDDRun:
                 number=state["index"] + 1, total=len(state["features"]),
             ),
             repair=(state.get("assessment") or {}).get("decision") in (
-                Decision.TEST_INVALID, Decision.IMPLEMENTATION_DEFECT,
+                Decision.TEST_INVALID, Decision.HARNESS_DEFECT, Decision.IMPLEMENTATION_DEFECT,
             ),
             previous_failure=(state.get("execution") or {}).get("log"),
         )
@@ -470,6 +531,11 @@ class TDDRun:
             task["approvedPackages"] = packages
         if self.test_packages:
             task["testPackages"] = self.test_packages
+            if role == AgentRole.TESTER and self.test_packages.get("jsdom"):
+                # The loader content is conveyed by path, not file content:
+                # Tester may read only test files and package.json, so it
+                # cannot read the loader itself; the prompt carries its API.
+                task["testLoader"] = TEST_LOADER_PATH
         if execution := state.get("execution"):
             task["execution"] = {
                 key: execution[key] for key in

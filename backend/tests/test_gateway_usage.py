@@ -105,3 +105,69 @@ def test_unconfigured_run_accounting_is_rejected_before_provider_call(settings, 
     with pytest.raises(ValueError, match="gateway run storage"):
         asyncio.run(gateway.complete([], system_instruction="Task", context=context, role=AgentRole.CODER))
     adapter.complete.assert_not_awaited()
+
+
+def test_transient_provider_errors_retry_then_succeed(usage_gateway, monkeypatch):
+    """A rate limit followed by a timeout still completes the same call."""
+    import ai_coder.llm.gateway as gateway_module
+
+    monkeypatch.setattr(gateway_module, "GATEWAY_RETRY_BACKOFF_SECONDS", (0.0, 0.0))
+    _storage, gateway, adapter, context = usage_gateway
+    adapter.complete.side_effect = [
+        LLMError(429, "FIXTURE_RATE_LIMIT", "Try later"),
+        LLMError(504, "FIXTURE_TIMEOUT", "Too slow"),
+        {
+            "message": {"content": "Done"},
+            "usage": {"inputTokens": 2, "outputTokens": 3, "totalTokens": 11},
+            "model": "fixture", "resolvedModel": "fixture", "timing": {},
+        },
+    ]
+    result = asyncio.run(gateway.complete(
+        [], system_instruction="Task", context=context, role=AgentRole.CODER,
+    ))
+    assert result["message"]["content"] == "Done"
+    assert adapter.complete.await_count == 3
+    usage = _storage.get_usage(context)
+    assert (usage.api_calls, usage.total_tokens) == (1, 11)
+
+
+def test_non_transient_provider_errors_do_not_retry(usage_gateway):
+    """An invalid reply fails on the first attempt; retrying would fail the same way."""
+    _storage, gateway, adapter, context = usage_gateway
+    adapter.complete.side_effect = LLMError(502, "FIXTURE_INVALID_REPLY", "Bad reply")
+    with pytest.raises(LLMError) as excinfo:
+        asyncio.run(gateway.complete(
+            [], system_instruction="Task", context=context, role=AgentRole.CODER,
+        ))
+    assert excinfo.value.code == "FIXTURE_INVALID_REPLY"
+    assert adapter.complete.await_count == 1
+    assert _storage.get_usage(context).api_calls == 0
+
+
+def test_transient_provider_errors_fail_after_three_attempts(usage_gateway, monkeypatch):
+    """Exhausted retries surface the last provider error without adding usage."""
+    import ai_coder.llm.gateway as gateway_module
+
+    monkeypatch.setattr(gateway_module, "GATEWAY_RETRY_BACKOFF_SECONDS", (0.0, 0.0))
+    _storage, gateway, adapter, context = usage_gateway
+    adapter.complete.side_effect = LLMError(429, "FIXTURE_RATE_LIMIT", "Try later")
+    with pytest.raises(LLMError) as excinfo:
+        asyncio.run(gateway.complete(
+            [], system_instruction="Task", context=context, role=AgentRole.CODER,
+        ))
+    assert excinfo.value.code == "FIXTURE_RATE_LIMIT"
+    assert adapter.complete.await_count == 3
+    assert _storage.get_usage(context).api_calls == 0
+
+
+def test_transient_error_classification():
+    assert LLMError(429, "GROQ_RATE_LIMIT", "slow").is_transient
+    assert LLMError(504, "GROQ_TIMEOUT", "slow").is_transient
+    assert LLMError(502, "GROQ_UNAVAILABLE", "down").is_transient
+    assert LLMError(502, "LLM_UNAVAILABLE", "down").is_transient
+    assert not LLMError(502, "GROQ_INVALID_REPLY", "bad").is_transient
+    assert not LLMError(400, "GROQ_BAD_REQUEST", "bad").is_transient
+    # Local prerequisite failures are not transient: retrying a missing
+    # Codex CLI binary cannot succeed.
+    assert not LLMError(503, "CODEX_CLI_UNAVAILABLE", "no cli").is_transient
+    assert not LLMError(502, "CODEX_UNAVAILABLE", "cli failed").is_transient

@@ -31,7 +31,12 @@ workspace has no root `index.html`, the workflow creates the missing
 loads `app.js` as an ES module and provides an `#app` mount element. A workspace
 with an entry page uses its existing files. For browser projects the backend provisions
 `jsdom` as a development dependency before verification or test authorship.
-The Tester receives the available package in `testPackages`. When Red fails
+The Tester receives the available package in `testPackages`. For browser projects
+the backend also provisions the canonical DOM test loader at
+`test/helpers/loadApp.js`, which installs the JSDOM document as the global
+document before importing the app module; DOM tests must load the app through
+it instead of importing app code in Node and asserting on a separate JSDOM
+document (see the contract in [interfaces.md](interfaces.md)). When Red fails
 because the starter entry still needs the planned implementation, the workflow
 can send the first implementation task to Coder. Real browser
 checks still cover rendering and actual downloads. The backend packages
@@ -67,6 +72,7 @@ flowchart TD
     review --> redRoute{"LangGraph routes the Tester's assessment"}
     redRoute -->|"Feature is missing as expected: Red"| code["Coder agent reads the spec, tests and failure, then returns implementation content for the workflow to write"]
     redRoute -->|"Test is invalid or misses a criterion"| write
+    redRoute -->|"Test harness cannot observe the implementation (deterministic check)"| write
     redRoute -->|"Failed test hook reported blocked; one setup repair"| write
     redRoute -->|"Already passing and criteria verified"| regression["Run the full project suite"]
     redRoute -->|"Unclear spec or environment blocker"| pause["Record the blocker and notify the Coordinator"]
@@ -78,7 +84,7 @@ flowchart TD
     greenRoute -->|"Failure or execution error"| diagnose["Tester agent diagnoses this execution"]
     diagnose --> fixRoute{"LangGraph applies the diagnosis and repair limit"}
     fixRoute -->|"Implementation defect and budget available"| code
-    fixRoute -->|"Test defect"| write
+    fixRoute -->|"Test or harness defect"| write
     fixRoute -->|"Blocker, unknown cause or budget exhausted"| pause
 ```
 
@@ -87,6 +93,10 @@ Both phases of the verify node check the same planned files in order, stopping a
 An absent project JavaScript module identified by the runner is routed deterministically to Coder when it matches the specified module paths (or no paths were specified). Red treats this as expected failure; Green treats it as an implementation defect. Imports outside the project, npm packages, test files, and paths conflicting with an explicitly specified module remain outside this shortcut. Other failures still use Tester diagnosis. Completion relies on Planner's criteria and Tester's executable coverage.
 
 When a test run reports SyntaxError, the executor performs up to ten seconds of `node --check` on the implicated JavaScript files. It selects the ES module parser explicitly when the loader identifies the module. If a compiler error has no source location, the fallback also checks CommonJS before assigning the error to a typeless `.js` file. A verified syntax failure in the scoped test goes straight to Tester. A verified syntax failure in an implementation file goes straight to Coder, targeting just that file during Green repair. These paths skip the model diagnosis. If syntax attribution is unavailable, the original failure is retained for diagnosis.
+
+A DOM test can only observe the implementation when the app module runs inside the JSDOM document the test asserts on. Importing app code in Node and asserting on a separate JSDOM document mounts nothing, so the tests fail no matter how correct the implementation is. At Red, after the deterministic syntax and missing-module checks, the workflow runs a static harness-viability check on the test: a test that creates a JSDOM document, imports project code in Node without bridging, and asserts on element ids no project HTML provides is routed back to Tester as a harness defect without a model diagnosis and without spending repair budget (at most two viability rewrites per feature; a third pauses the run as blocked). At Green, the same defect is one of the model diagnosis outcomes: `harness_defect` is distinct from `test_invalid` (wrong assertions) and `implementation_defect`, and routes back to Tester. The diagnosis task carries the fixed runner command and the execution environment (Node runs the import; a JSDOM document created inside a test is a separate realm) so the diagnoser can tell the cases apart.
+
+Repair budget is per feature and global: at most two repair rounds per feature (`max_repairs_per_feature`, default 2) and at most three per run (`max_repairs`, default 3), so one bad feature cannot eat the whole run. A repair round is charged when routing returns to Tester or, in Green, to Coder. Red routing to Coder is not charged. Transient provider errors (rate limit, timeout) do not consume repair budget: the shared LLM gateway retries them up to three attempts with backoff, and a turn interrupted by a provider error resumes at the same node without re-charging.
 
 ## Running and verifying the workflow
 

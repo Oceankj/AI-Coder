@@ -328,6 +328,23 @@ repairs only the Coder changes code; tests stay as the specification. The server
 enforces these role and path permissions (`workspaces/permissions.py`), checking
 both the requested name and the real file behind any symlink.
 
+### DOM test loading contract
+
+DOM tests load the app through the canonical loader at
+`test/helpers/loadApp.js`, provisioned by the backend with the `jsdom` test
+package. The loader creates a JSDOM document, installs it as the global
+document, imports the app module, waits for the app to mount into `#app`, and
+returns `{dom, window, document, app}` plus `closeApp` to restore globals.
+The Tester receives the loader path in its task (`testLoader`); the prompt
+carries the loader API because Tester may read only test files and
+`package.json`, not the loader itself. A test must never import app modules in
+Node and assert on a separate JSDOM document: a Node import can never mount UI
+into that document, so such tests fail no matter how correct the implementation
+is. The workflow's Red-phase harness-viability check routes that pattern back
+to Tester as a `harness_defect` without spending repair budget; the same
+decision is available to model diagnosis at Green. See
+[coordinator-tdd.md](coordinator-tdd.md) for the routing rules.
+
 ## Internal backend responsibilities
 
 | Service | Responsibility | Why it is internal |

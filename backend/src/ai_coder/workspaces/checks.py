@@ -19,6 +19,7 @@ from typing import BinaryIO
 
 from ai_coder.storage.repository import FileStorage
 from ai_coder.models import CheckExecution, RunContext, format_timestamp
+from ai_coder.workspaces.browser import TEST_LOADER_PATH
 from ai_coder.workspaces.permissions import TEST_FILE_SUFFIX, is_test_file
 
 DEFAULT_TIMEOUT_SECONDS = 60.0
@@ -106,6 +107,99 @@ async def _unavailable_test_import(project: Path, test_file: str, unavailable: C
     if code == 0 and output:
         return targets[json.loads(output)]
     return None
+
+
+# A DOM test can only observe the implementation when the app module runs
+# inside the JSDOM document the test asserts on. Importing app code in Node
+# and querying a separate JSDOM document mounts nothing, so the tests fail
+# no matter how correct the implementation is. That is a harness defect, not
+# an implementation defect, and sending it to Coder wastes repair budget.
+_JSDOM_PATTERN = re.compile(r"\bjsdom\b")
+_LOADER_IMPORT_PATTERN = re.compile(r"""['"][^'"]*helpers/loadApp(?:\.js)?['"]""")
+_GLOBAL_DOCUMENT_PATTERN = re.compile(r"global(?:This)?\.(?:document|window)\s*=")
+_WINDOW_EVAL_PATTERN = re.compile(r"\.eval\s*\(")
+_RUN_SCRIPTS_PATTERN = re.compile(r"runScripts\s*:\s*['\"]dangerously['\"]")
+_REQUIRE_PATTERN = re.compile(r"""require\(\s*['"]([^'"]+)['"]\s*\)""")
+_IMPORT_SPECIFIER_PATTERN = re.compile(r"""import\s+(?:[^'"]+\s+from\s+)?['"]([^'"]+)['"]""")
+_DYNAMIC_IMPORT_PATTERN = re.compile(r"""import\(\s*['"`]([^'"`]+)['"`]""")
+_QUERY_SELECTOR_PATTERN = re.compile(r"""querySelector(?:All)?\(\s*['"`]([^'"`]+)['"`]""")
+_GET_BY_ID_PATTERN = re.compile(r"""getElementById\(\s*['"`]([^'"`]+)['"`]""")
+_ID_IN_SELECTOR_PATTERN = re.compile(r"#([\w-]+)")
+_HTML_ID_PATTERN = re.compile(r"""\bid\s*=\s*['"]([^'"]+)['"]""")
+
+
+def _resolve_project_import(test_path: str, specifier: str, project_files: Collection[str]) -> str | None:
+    """Resolve a relative import against the test file to a project path, or None."""
+    if not specifier.startswith(("./", "../", "/")):
+        return None
+    files = set(project_files)
+    base = (Path(test_path).parent / specifier).as_posix()
+    normalized = os.path.normpath(base)
+    for candidate in (normalized, f"{normalized}.js", f"{normalized}.mjs", f"{normalized}.cjs", f"{normalized}/index.js"):
+        if candidate in files:
+            return candidate
+    return None
+
+
+def check_test_harness_viability(
+    source: str, *, test_path: str, project_dir: Path, project_files: Collection[str],
+) -> str | None:
+    """Flag a DOM test whose loading cannot observe the implementation.
+
+    Returns a reason for Tester to fix the harness, or None when the test
+    loading looks viable. Deterministic: it only flags the case it can prove
+    — a test that creates a JSDOM document, imports project code in Node
+    without bridging, and asserts on element ids no project HTML provides.
+    Anything else falls through to model diagnosis.
+    """
+    if not _JSDOM_PATTERN.search(source):
+        return None
+    if (
+        _LOADER_IMPORT_PATTERN.search(source)
+        or _GLOBAL_DOCUMENT_PATTERN.search(source)
+        or _WINDOW_EVAL_PATTERN.search(source)
+        or (_RUN_SCRIPTS_PATTERN.search(source) and "readFileSync" in source and ".html" in source)
+    ):
+        return None
+    specifiers = (
+        _REQUIRE_PATTERN.findall(source)
+        + _IMPORT_SPECIFIER_PATTERN.findall(source)
+        + _DYNAMIC_IMPORT_PATTERN.findall(source)
+    )
+    project_imports = [
+        specifier for specifier in specifiers
+        if (resolved := _resolve_project_import(test_path, specifier, project_files)) is not None
+        and not is_test_file(resolved) and resolved != TEST_LOADER_PATH
+    ]
+    if not project_imports and "import(" not in source:
+        return None
+    queried_ids = {
+        element_id
+        for selector in _QUERY_SELECTOR_PATTERN.findall(source)
+        for element_id in _ID_IN_SELECTOR_PATTERN.findall(selector)
+    } | set(_GET_BY_ID_PATTERN.findall(source))
+    if not queried_ids:
+        return None
+    html_ids = set()
+    for path in project_files:
+        if not path.lower().endswith((".html", ".htm")):
+            continue
+        try:
+            html_ids |= set(_HTML_ID_PATTERN.findall((project_dir / path).read_text(encoding="utf-8", errors="replace")))
+        except OSError:
+            continue
+    missing = sorted(queried_ids - html_ids)
+    if not missing:
+        return None
+    imported = project_imports[0] if project_imports else "a project module via a dynamic import"
+    return (
+        f"The test imports {imported} in Node but asserts on #{missing[0]} in a separate "
+        "JSDOM document without installing that document as the global document or loading the "
+        "app through test/helpers/loadApp.js. A Node import can never mount UI into the JSDOM "
+        "document, so these tests cannot pass even with a correct implementation. Load the app "
+        "through test/helpers/loadApp.js or set the JSDOM document as the global document before "
+        "importing the app module."
+    )
 
 
 async def run_checks(

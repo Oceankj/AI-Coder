@@ -40,16 +40,19 @@ def structured_reply(content, *, with_tools=False):
 
 @pytest.mark.parametrize("stage,node", [("Tester author.", "tests"), ("Coder.", "code")])
 def test_rate_limit_resumes_exact_step_after_restart(settings, monkeypatch, stage, node):
+    monkeypatch.setattr("ai_coder.llm.gateway.GATEWAY_RETRY_BACKOFF_SECONDS", (0.0, 0.0))
     calls = []
-    interrupted = False
+    failures = 0
 
     async def provider(_client, _url, **kwargs):
-        nonlocal interrupted
+        nonlocal failures
         messages = kwargs["json"]["messages"]
         prompt = task_instructions(messages[1]["content"])
         calls.append(prompt.split(".")[0])
-        if prompt.startswith(stage) and not interrupted:
-            interrupted = True
+        # Fail every gateway attempt (3) so the turn really interrupts; a
+        # single transient 429 is retried transparently and never blocks.
+        if prompt.startswith(stage) and failures < 3:
+            failures += 1
             return httpx.Response(429, json={"error": {"message": "fixture quota"}})
         if prompt.startswith("Planner."):
             return structured_reply(json.dumps({"spec": "Export add from add.cjs.", "features": [
@@ -101,13 +104,16 @@ def test_rate_limit_resumes_exact_step_after_restart(settings, monkeypatch, stag
     (httpx.ReadTimeout("fixture timeout"), "GROQ_TIMEOUT"),
 ])
 def test_workspace_chat_runs_red_green_via_groq(settings, monkeypatch, browser_test_install, post_write_error, expected_code):
+    monkeypatch.setattr("ai_coder.llm.gateway.GATEWAY_RETRY_BACKOFF_SECONDS", (0.0, 0.0))
     source = "const test = require('node:test');\nconst assert = require('node:assert/strict');\ntest('adds', () => assert.equal(require('./add.cjs').add(1,2), 3));"
     transport = AsyncMock(side_effect=[
         reply(tool="startRun", arguments={"description": "Build an adder", "requirements": []}),
         structured_reply(json.dumps({"spec": "Export add.", "features": [planned_feature(implementation=["add.cjs", "index.html"])]})),
         structured_reply(json.dumps({"content": source})),
         structured_reply(json.dumps({"content": "exports.add = (a,b) => a+b;"})),
-        post_write_error,
+        # Fail every gateway attempt (3); a single transient error is
+        # retried transparently and never blocks the run.
+        post_write_error, post_write_error, post_write_error,
         structured_reply(json.dumps({"content": "<title>Addition</title>"})),
         reply("The addition test passed."),
     ])
@@ -169,7 +175,8 @@ def test_workspace_chat_runs_red_green_via_groq(settings, monkeypatch, browser_t
             assert definition["type"] == "function" and "parameters" in definition["function"]
     records = [json.loads(row) for row in settings.llm_record_path.read_text().splitlines()]
     completed = [record for record in records if record["event"] == "completed"]
-    assert len(completed) == transport.await_count - 1
+    # Three failed gateway attempts, not one: each produces a FAILED record.
+    assert len(completed) == transport.await_count - 3
     assert any(record["event"] == "failed" and record.get("errorCode") == expected_code for record in records)
     assert all(record["provider"] == "groq" and record["resolvedModel"] == "resolved-groq-model" for record in completed)
     assert {r.get("role") for r in completed} == {None, "coordinator", "planner", "tester", "coder"}
@@ -251,11 +258,16 @@ def test_tester_repeated_read_errors_stop_before_quota_is_drained(settings, monk
 
 
 def test_groq_rate_limit_before_any_test_file_keeps_run_resumable(settings, monkeypatch, browser_test_install):
+    monkeypatch.setattr("ai_coder.llm.gateway.GATEWAY_RETRY_BACKOFF_SECONDS", (0.0, 0.0))
     transport = AsyncMock(side_effect=[
         reply(tool="startRun", arguments={"description": "Build a todo app", "requirements": []}),
         structured_reply(json.dumps({"spec": "Create a todo app.", "features": [
             planned_feature("Todo", ["Adding an item displays it."], tests=["todo.test.js"], implementation=["index.html"]),
         ]})),
+        # Fail every gateway attempt (3); a single transient 429 is retried
+        # transparently and never blocks the run.
+        httpx.Response(429, json={"error": {"message": "quota"}}),
+        httpx.Response(429, json={"error": {"message": "quota"}}),
         httpx.Response(429, json={"error": {"message": "quota"}}),
     ])
     monkeypatch.setattr(httpx.AsyncClient, "post", transport)
@@ -273,7 +285,7 @@ def test_groq_rate_limit_before_any_test_file_keeps_run_resumable(settings, monk
         assert detail["status"] == "blocked"
         assert detail["error"] == "Groq's quota or rate limit was reached."
         assert app.state.storage.get_run(workspace, run_id).continuation is not None
-        assert transport.await_count == 3
+        assert transport.await_count == 5
 
 
 def test_coordinator_repeated_successful_tool_calls_hit_step_limit(settings, monkeypatch):

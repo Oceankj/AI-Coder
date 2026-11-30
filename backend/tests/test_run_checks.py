@@ -16,7 +16,7 @@ from ai_coder.mcp.tools.execution import ExecutionTools
 from ai_coder.mcp.tools.scope import ToolScope
 from ai_coder.models import AgentRole, RunContext
 from ai_coder.storage.repository import FileStorage
-from ai_coder.workspaces.checks import _parse_tap_counts, run_checks as run_project_checks
+from ai_coder.workspaces.checks import _parse_tap_counts, check_test_harness_viability, run_checks as run_project_checks
 from ai_coder.workspaces.permissions import PermissionDeniedError
 
 pytestmark = pytest.mark.skipif(shutil.which("node") is None, reason="Node.js is not installed")
@@ -298,3 +298,128 @@ def test_node_timeout_includes_wait_after_output_closes(storage, context, tmp_pa
     write(storage, context, "test.test.js", "// test")
     result = asyncio.run(asyncio.wait_for(run_project_checks(storage, context, timeout_seconds=.1), 2))
     assert result.timed_out and result.exit_code is None
+
+
+# --- DOM test harness viability (orchestration/tdd.py assess) -----------------
+# A test that imports app code in Node and asserts on a separate JSDOM
+# document can never observe the mounted UI. The check flags only the case it
+# can prove, so anything else falls through to model diagnosis.
+
+BAD_PATTERN_TEST = """\
+const test = require('node:test');
+const assert = require('node:assert/strict');
+const { JSDOM } = require('jsdom');
+const path = require('node:path');
+test('genre select exists', async () => {
+  const dom = new JSDOM('<!doctype html><body><main id="app"></main></body>', { url: 'http://localhost/' });
+  const appPath = path.join(__dirname, '..', 'app.js');
+  await import(`file://${appPath}`);
+  const select = dom.window.document.querySelector('#genre-select');
+  assert.ok(select, '#genre-select element should exist');
+});
+"""
+
+LOADER_TEST = """\
+const test = require('node:test');
+const assert = require('node:assert/strict');
+const { loadApp, closeApp } = require('./helpers/loadApp.js');
+test('genre select exists', async () => {
+  const loaded = await loadApp({ module: 'app.js' });
+  try {
+    assert.ok(loaded.document.querySelector('#genre-select'));
+  } finally {
+    closeApp(loaded);
+  }
+});
+"""
+
+
+@pytest.fixture
+def dom_project(tmp_path):
+    """A browser project whose HTML mounts only #app."""
+    (tmp_path / "index.html").write_text(
+        '<!doctype html><html><body><main id="app"></main>'
+        '<script type="module" src="./app.js"></script></body></html>', encoding="utf-8",
+    )
+    (tmp_path / "app.js").write_text("export {};\n", encoding="utf-8")
+    return tmp_path
+
+
+def test_harness_viability_flags_node_import_with_separate_jsdom(dom_project):
+    reason = check_test_harness_viability(
+        BAD_PATTERN_TEST, test_path="test/genre.test.js",
+        project_dir=dom_project,
+        project_files=["index.html", "app.js", "test/genre.test.js"],
+    )
+    assert reason is not None
+    assert "#genre-select" in reason
+    assert "test/helpers/loadApp.js" in reason
+
+
+def test_harness_viability_accepts_loader_based_test(dom_project):
+    assert check_test_harness_viability(
+        LOADER_TEST, test_path="test/genre.test.js",
+        project_dir=dom_project,
+        project_files=["index.html", "app.js", "test/genre.test.js", "test/helpers/loadApp.js"],
+    ) is None
+
+
+def test_harness_viability_accepts_global_document_bridging(dom_project):
+    source = BAD_PATTERN_TEST.replace(
+        "await import(`file://${appPath}`);",
+        "globalThis.document = dom.window.document;\n  await import(`file://${appPath}`);",
+    )
+    assert check_test_harness_viability(
+        source, test_path="test/genre.test.js",
+        project_dir=dom_project,
+        project_files=["index.html", "app.js", "test/genre.test.js"],
+    ) is None
+
+
+def test_harness_viability_accepts_pure_function_test_with_static_dom(dom_project):
+    source = """\
+const test = require('node:test');
+const assert = require('node:assert/strict');
+const { JSDOM } = require('jsdom');
+const { add } = require('../utils.js');
+test('adds', () => {
+  assert.equal(add(1, 2), 3);
+  const dom = new JSDOM('<main id="app"></main>');
+  assert.ok(dom.window.document.querySelector('#app'));
+});
+"""
+    (dom_project / "utils.js").write_text("exports.add = (a, b) => a + b;\n", encoding="utf-8")
+    assert check_test_harness_viability(
+        source, test_path="test/utils.test.js",
+        project_dir=dom_project,
+        project_files=["index.html", "app.js", "test/utils.test.js", "utils.js"],
+    ) is None
+
+
+def test_harness_viability_flags_static_import_and_get_element_by_id(dom_project):
+    source = """\
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { JSDOM } from 'jsdom';
+import '../app.js';
+test('genre select exists', () => {
+  const dom = new JSDOM('<main id="app"></main>', { url: 'http://localhost/' });
+  assert.ok(dom.window.document.getElementById('genre-select'));
+});
+"""
+    reason = check_test_harness_viability(
+        source, test_path="test/genre.test.js",
+        project_dir=dom_project,
+        project_files=["index.html", "app.js", "test/genre.test.js"],
+    )
+    assert reason is not None
+    assert "#genre-select" in reason
+
+
+def test_harness_viability_ignores_tests_without_jsdom(dom_project):
+    assert check_test_harness_viability(
+        "const test = require('node:test');\ntest('x', () => {});\n",
+        test_path="test/plain.test.js",
+        project_dir=dom_project,
+        project_files=["index.html", "app.js", "test/plain.test.js"],
+    ) is None

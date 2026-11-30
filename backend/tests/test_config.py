@@ -18,14 +18,17 @@ def test_defaults_without_environment():
 def test_defaults():
     settings = Settings()
     assert settings.max_repairs == 3
+    assert settings.max_repairs_per_feature == 2
     assert settings.max_features == 4
     assert settings.agent_timeout_seconds == 600
     assert settings.setup_timeout_seconds == 120
+    assert settings.groq_timeout_seconds == 180
 
 
 def test_environment_overrides(monkeypatch, tmp_path):
     monkeypatch.setenv("AI_CODER_WORKSPACES_ROOT", str(tmp_path))
     monkeypatch.setenv("AI_CODER_MAX_REPAIRS", "1")
+    monkeypatch.setenv("AI_CODER_MAX_REPAIRS_PER_FEATURE", "1")
     monkeypatch.setenv("AI_CODER_MAX_FEATURES", "2")
     monkeypatch.setenv("AI_CODER_CORS_ORIGINS", "http://a.test, http://b.test")
     monkeypatch.setenv("AI_CODER_AGENT_TIMEOUT_SECONDS", "90")
@@ -33,6 +36,7 @@ def test_environment_overrides(monkeypatch, tmp_path):
     settings = load_settings()
     assert settings.workspaces_root == tmp_path.resolve()
     assert settings.max_repairs == 1
+    assert settings.max_repairs_per_feature == 1
     assert settings.max_features == 2
     assert settings.cors_origins == ("http://a.test", "http://b.test")
     assert settings.agent_timeout_seconds == 90
@@ -60,6 +64,8 @@ def test_named_groq_key_takes_precedence(monkeypatch):
     [
         ("AI_CODER_MAX_REPAIRS", "-1"),
         ("AI_CODER_MAX_REPAIRS", "two"),
+        ("AI_CODER_MAX_REPAIRS_PER_FEATURE", "-1"),
+        ("AI_CODER_MAX_REPAIRS_PER_FEATURE", "two"),
         ("AI_CODER_MAX_FEATURES", "0"),
         ("AI_CODER_AGENT_TIMEOUT_SECONDS", "0"),
         ("AI_CODER_AGENT_TIMEOUT_SECONDS", "-5"),

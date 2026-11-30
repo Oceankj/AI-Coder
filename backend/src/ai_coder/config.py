@@ -45,6 +45,7 @@ class EnvVar(StrEnum):
     """Supported backend environment keys, shared by loading and tests."""
     AI_CODER_WORKSPACES_ROOT = "AI_CODER_WORKSPACES_ROOT"
     AI_CODER_MAX_REPAIRS = "AI_CODER_MAX_REPAIRS"
+    AI_CODER_MAX_REPAIRS_PER_FEATURE = "AI_CODER_MAX_REPAIRS_PER_FEATURE"
     AI_CODER_MAX_FEATURES = "AI_CODER_MAX_FEATURES"
     AI_CODER_CORS_ORIGINS = "AI_CODER_CORS_ORIGINS"
     AI_CODER_AGENT_TIMEOUT_SECONDS = "AI_CODER_AGENT_TIMEOUT_SECONDS"
@@ -72,6 +73,9 @@ class Settings:
     # Repair rounds (Coder -> Tester again after failing tests) allowed per run,
     # shared by all features, to bound LLM calls on the free Gemini tier.
     max_repairs: int = 3
+    # Repair rounds allowed for a single feature. One bad feature must not eat
+    # the whole run budget; the global max_repairs cap still bounds the total.
+    max_repairs_per_feature: int = 2
     # Most features the Planner may split the work into; each feature costs a
     # Coder and a Tester pass.
     max_features: int = 4
@@ -89,7 +93,13 @@ class Settings:
     llm_record_path: Path = REPO_ROOT / "backend" / "records" / "llm.jsonl"
     groq_api_key: str = field(default="", repr=False)
     groq_model: str = "openai/gpt-oss-120b"
-    groq_timeout_seconds: float = 60.0
+    # Adapter timeout: connection liveness for one provider call. Raised from
+    # 60s after a real Coder repair turn was cut off at exactly 60.0s while the
+    # agent still had work to do. The gateway retries transient provider errors,
+    # so the worst case per model call is 3 attempts x 180s = 540s plus backoff,
+    # still inside agent_timeout_seconds (600s), which stays the outer bound
+    # for a task being stuck.
+    groq_timeout_seconds: float = 180.0
     youtube_api_key: str = field(default="", repr=False)
     codex_executable: str = "codex"
     codex_model: str = "gpt-5.6-luna"
@@ -106,6 +116,7 @@ def load_settings() -> Settings:
 
     AI_CODER_WORKSPACES_ROOT             directory for runtime data
     AI_CODER_MAX_REPAIRS                 integer, 0 or more
+    AI_CODER_MAX_REPAIRS_PER_FEATURE     integer, 0 or more
     AI_CODER_MAX_FEATURES                integer, 1 or more
     AI_CODER_CORS_ORIGINS                comma-separated list of origins
     AI_CODER_AGENT_TIMEOUT_SECONDS       number, more than 0
@@ -132,6 +143,11 @@ def load_settings() -> Settings:
         workspaces_root=Path(root).resolve() if root else defaults.workspaces_root,
         max_repairs=_non_negative_int(
             EnvVar.AI_CODER_MAX_REPAIRS, env(EnvVar.AI_CODER_MAX_REPAIRS), defaults.max_repairs
+        ),
+        max_repairs_per_feature=_non_negative_int(
+            EnvVar.AI_CODER_MAX_REPAIRS_PER_FEATURE,
+            env(EnvVar.AI_CODER_MAX_REPAIRS_PER_FEATURE),
+            defaults.max_repairs_per_feature,
         ),
         max_features=_positive_int(
             EnvVar.AI_CODER_MAX_FEATURES, env(EnvVar.AI_CODER_MAX_FEATURES), defaults.max_features
