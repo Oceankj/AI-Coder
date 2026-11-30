@@ -39,6 +39,11 @@ loaded automatically. Env files use python-dotenv syntax; they are not shell scr
 | `BACKEND_HOST` | `127.0.0.1` | Bind address |
 | `BACKEND_PORT` | `8000` | HTTP port |
 | `AI_CODER_CORS_ORIGINS` | Localhost/127.0.0.1 on port 5173 | Comma-separated permitted frontend origins |
+| `YOUTUBE_API_KEY` | Empty | Optional YouTube Data API v3 key for Planner's read-only `searchMusicVideos` tool |
+
+Set `YOUTUBE_API_KEY` in the backend's `.env.local` after enabling YouTube Data API v3 in Google Cloud.
+Planner can look up a small sample of public music videos while designing a project. The tool returns titles and YouTube links.
+The key stays in the backend. Generated apps and their tests have no runtime dependency on the tool.
 
 The [backend specification](../docs/backend-spec.md) documents the remaining
 `AI_CODER_*` settings. The backend never reads frontend or root env files.

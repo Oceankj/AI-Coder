@@ -53,6 +53,7 @@ class EnvVar(StrEnum):
     GROQ_API_KEY = "GROQ_API_KEY"
     GROQ_MODEL = "GROQ_MODEL"
     GROQ_TIMEOUT_SECONDS = "GROQ_TIMEOUT_SECONDS"
+    YOUTUBE_API_KEY = "YOUTUBE_API_KEY"
     GEMINI_API_KEY = "GEMINI_API_KEY"
     GEMINI_MODEL = "GEMINI_MODEL"
     GEMINI_TIMEOUT_SECONDS = "GEMINI_TIMEOUT_SECONDS"
@@ -89,6 +90,7 @@ class Settings:
     groq_api_key: str = field(default="", repr=False)
     groq_model: str = "openai/gpt-oss-120b"
     groq_timeout_seconds: float = 60.0
+    youtube_api_key: str = field(default="", repr=False)
     codex_executable: str = "codex"
     codex_model: str = "gpt-5.6-luna"
     codex_timeout_seconds: float = 150.0
@@ -119,6 +121,7 @@ def load_settings() -> Settings:
         groq_api_key=(env(EnvVar.AI_CODER_GROQ_API_KEY) or env(EnvVar.GROQ_API_KEY, "")).strip(),
         groq_model=env(EnvVar.GROQ_MODEL, defaults.groq_model).strip() or defaults.groq_model,
         groq_timeout_seconds=_positive_float(EnvVar.GROQ_TIMEOUT_SECONDS, env(EnvVar.GROQ_TIMEOUT_SECONDS), defaults.groq_timeout_seconds),
+        youtube_api_key=env(EnvVar.YOUTUBE_API_KEY, "").strip(),
         gemini_api_key=env(EnvVar.GEMINI_API_KEY, "").strip(),
         gemini_model=env(EnvVar.GEMINI_MODEL, defaults.gemini_model).strip() or defaults.gemini_model,
         gemini_timeout_seconds=_positive_float(EnvVar.GEMINI_TIMEOUT_SECONDS, env(EnvVar.GEMINI_TIMEOUT_SECONDS), defaults.gemini_timeout_seconds),

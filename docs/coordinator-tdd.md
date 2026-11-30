@@ -120,5 +120,7 @@ Run `backend/e2e/run.sh chat-run` for the Chrome walkthrough, or run `.venv/bin/
 
 ## Mixer example request
 
-To try the Mixer example, submit the [Mixer brief](../backend/e2e/mixer-request.md)
-in a new workspace. The workflow uses the standard browser starter.
+To try the Mixer example, submit the [original product prompt](../backend/e2e/mixer-request.md)
+in a new workspace. The workflow uses the standard browser starter. If the
+backend has a `YOUTUBE_API_KEY`, Planner can look up public music videos as
+references while designing the app.

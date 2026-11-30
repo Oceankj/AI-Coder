@@ -4,6 +4,11 @@
 
 import asyncio
 import json
+from dataclasses import replace
+from types import SimpleNamespace
+from unittest.mock import AsyncMock
+
+import httpx
 from langchain_core.messages import AIMessage, ToolMessage
 from langchain_core.tools import tool
 
@@ -118,6 +123,44 @@ def test_scoped_role_records_lifecycle_without_explicit_metadata(settings):
     assert task.result.outcome == "success"
     assert task.feature is None and not task.repair
     assert any(event.type == "role_started" for event in storage.list_events(context))
+
+
+@pytest.mark.parametrize("api_key", ["", "test-youtube-key"])
+def test_planner_offers_youtube_search_only_when_configured(settings, monkeypatch, api_key):
+    execute = AsyncMock(return_value=AgentResponse(output=None, messages=[]))
+    planner = Planner(SimpleNamespace(execute=execute, settings=replace(settings, youtube_api_key=api_key)))
+    request = {"request": {"description": "Create a music playlist mixer", "requirements": []}}
+    upstream = AsyncMock()
+    monkeypatch.setattr(httpx.AsyncClient, "get", upstream)
+
+    asyncio.run(planner.specify(request, limit=1))
+    tools = execute.await_args.kwargs["tools"]
+    upstream.assert_not_called()
+    if not api_key:
+        assert tools is None
+        return
+
+    [search] = tools
+    assert search.name == "searchMusicVideos"
+    url = "https://www.googleapis.com/youtube/v3/search"
+    upstream.return_value = httpx.Response(200, request=httpx.Request("GET", url), json={
+        "items": [{"id": {"videoId": "test-video1"}, "snippet": {"title": "Jazz &amp; Soul"}}],
+    })
+    result = asyncio.run(search.ainvoke({"query": "jazz", "limit": 1}))
+
+    assert upstream.await_args.args == (url,)
+    assert upstream.await_args.kwargs["headers"] == {"X-Goog-Api-Key": api_key}
+    params = upstream.await_args.kwargs["params"]
+    assert (params["type"], params["q"], params["maxResults"]) == ("video", "jazz", 1)
+    assert "key" not in params
+    assert result == {"videos": [{
+        "videoId": "test-video1", "title": "Jazz & Soul", "url": "https://www.youtube.com/watch?v=test-video1",
+    }]}
+
+    upstream.return_value = httpx.Response(403, request=httpx.Request("GET", url), text=api_key)
+    assert asyncio.run(search.ainvoke({"query": "jazz"})) == {
+        "videos": [], "error": "YouTube search unavailable (HTTP 403).",
+    }
 
 
 def test_file_apply_failure_keeps_written_paths(settings):

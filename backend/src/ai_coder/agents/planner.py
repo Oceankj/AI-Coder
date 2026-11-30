@@ -8,6 +8,7 @@ from typing import Annotated
 
 from pydantic import BaseModel, ConfigDict, Field
 
+from ai_coder.agents.music_tools import youtube_search_tool
 from ai_coder.agents.planning_context import planner_files
 from ai_coder.agents.runtime import AgentExecutionError
 from ai_coder.models import AgentRole
@@ -108,6 +109,7 @@ class Planner:
         validate_output = partial(
             _validate_plan, limit=limit, pending_count=pending_count, existing_files=existing_paths,
         )
+        youtube_api_key = self.runtime.settings.youtube_api_key
         response = await self.runtime.execute(
             AgentRole.PLANNER, self.SYSTEM_PROMPT, payload,
             instructions="Planner. Cover the request in "
@@ -132,6 +134,6 @@ class Planner:
             "If pendingFeatures is present, assign paths in order. Otherwise, on clarification revise only the current feature.",
             stage="Planner",
             schema=Plan, validate_output=validate_output, use_file_tools=project_files is not None,
-            task_record=task_record,
+            task_record=task_record, tools=[youtube_search_tool(youtube_api_key)] if youtube_api_key else None,
         )
         return response.output
