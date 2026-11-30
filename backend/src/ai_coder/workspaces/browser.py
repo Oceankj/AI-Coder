@@ -39,9 +39,3 @@ def seed_browser_project(project: Path) -> list[str]:
             continue
         created.append(name)
     return created
-
-
-def has_unimplemented_browser_entry(project: Path) -> bool:
-    entry = project / "app.js"
-    return (not entry.is_symlink() and entry.is_file()
-            and entry.read_bytes() == BROWSER_STARTER_FILES["app.js"].encode("utf-8"))

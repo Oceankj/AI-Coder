@@ -31,7 +31,7 @@ from ai_coder.workspaces.checks import run_checks
 def test_green_missing_implementation_returns_to_coder():
     state = {"execution": {"id": 2, "outcome": "failed", "failed": 2, "timedOut": False}}
     assessment = Assessment(
-        decision=Decision.EXPECTED_FAILURE,
+        decision=Decision.IMPLEMENTATION_DEFECT,
         reason="src/todo.js is missing after Coder wrote index.html.",
     )
     route, corrected = TDDRun.route_assessment(assessment, state, "Green")

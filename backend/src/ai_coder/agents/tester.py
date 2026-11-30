@@ -3,11 +3,13 @@
 """Black-box test authorship and read-only diagnosis of runner evidence."""
 
 from enum import StrEnum
+from typing import Literal
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict
 
 from ai_coder.agents.tools import FileContent, package_request_tool
 from ai_coder.models import AgentRole
+from ai_coder.structured_types import NonBlankText
 
 
 class Decision(StrEnum):
@@ -23,7 +25,16 @@ class Assessment(BaseModel):
     model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
 
     decision: Decision
-    reason: str = Field(min_length=1)
+    reason: NonBlankText
+
+
+class RedAssessment(Assessment):
+    decision: Literal[Decision.EXPECTED_FAILURE, Decision.ALREADY_PASSING,
+                      Decision.TEST_INVALID, Decision.BLOCKED, Decision.UNKNOWN]
+
+
+class GreenAssessment(Assessment):
+    decision: Literal[Decision.IMPLEMENTATION_DEFECT, Decision.TEST_INVALID, Decision.BLOCKED, Decision.UNKNOWN]
 
 
 class Tester:
@@ -72,6 +83,6 @@ class Tester:
         )
         response = await self.runtime.execute(
             AgentRole.TESTER, self.SYSTEM_PROMPT, task, instructions=prompt, stage=f"Tester diagnosis ({phase})",
-            schema=Assessment, task_record=task_record,
+            schema=RedAssessment if red else GreenAssessment, task_record=task_record,
         )
         return response.output

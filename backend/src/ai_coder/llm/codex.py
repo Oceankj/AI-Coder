@@ -117,7 +117,7 @@ class CodexAdapter:
             instructions += "For tool calls, set content to an empty string.\n"
         else:
             response_schema = structured_content_schema(response_schema)
-            instructions += "For tool calls, set content to null. For final answers, return the content object.\n"
+            instructions += "Put the final answer in reply.content or list tool calls in reply.tool_calls.\n"
         schema = tool_reply_schema(tools, response_schema)
 
         async def decide(turn_payload):

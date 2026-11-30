@@ -7,6 +7,7 @@ import asyncio
 from langchain_core.tools import tool
 
 from ai_coder.models import RunContext
+from ai_coder.structured_types import NonBlankText
 
 
 class Coordinator:
@@ -49,10 +50,8 @@ class Coordinator:
         workspace_id = self.workspace_id
 
         @tool("startRun", return_direct=True)
-        async def start_run(description: str, requirements: list[str]) -> str:
+        async def start_run(description: NonBlankText, requirements: list[str]) -> str:
             """Start development in this workspace. Supply a non-empty description and a requirements list, which may be empty."""
-            if not description.strip():
-                return "A description is required."
             if not action:
                 originals = [content for role, content in messages if role == "user"]
                 requirements = [*requirements, "Original user messages (latest clarification takes precedence):\n"
@@ -80,10 +79,10 @@ class Coordinator:
             }
 
         @tool("resumeRun", return_direct=True)
-        async def resume_run(clarification: str, run_id: str = "") -> str:
+        async def resume_run(clarification: NonBlankText, run_id: str = "") -> str:
             """Retry a blocked run using the user's instruction, keeping its run ID and project files."""
             run = self._selected_run(run_id)
-            if not run or not clarification.strip():
+            if not run:
                 return "A blocked run and instruction are required."
             if not action:
                 if (run.continuation or {}).get("requested_package"):

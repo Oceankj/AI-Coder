@@ -4,6 +4,7 @@
 
 from collections.abc import Collection
 from functools import partial
+from re import escape
 from typing import Annotated
 
 from pydantic import BaseModel, ConfigDict, Field
@@ -12,24 +13,32 @@ from ai_coder.agents.music_tools import youtube_search_tool
 from ai_coder.agents.planning_context import planner_files
 from ai_coder.agents.runtime import AgentExecutionError
 from ai_coder.models import AgentRole
+from ai_coder.structured_types import NonBlankText, nonempty_array, nonnullable, require_one_field
 from ai_coder.workspaces.browser import BROWSER_STARTER_FILES
 from ai_coder.workspaces.browser_checks import BrowserChecks
 from ai_coder.workspaces.permissions import TEST_FILE_SUFFIX, can_write
 from ai_coder.workspaces.service import InvalidPathError, validate_relative_path
 
 
-class Feature(BaseModel):
-    model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
+TestPath = Annotated[str, Field(json_schema_extra={"pattern": escape(TEST_FILE_SUFFIX) + "$"})]
 
-    title: str = Field(min_length=1)
-    criteria: list[Annotated[str, Field(min_length=1)]] = Field(min_length=1)
-    testFiles: list[str] = Field(description=f"Unique Node test paths ending in {TEST_FILE_SUFFIX}. Empty for browser-only features.")
-    implementationFiles: list[str] = Field(
+
+class Feature(BaseModel):
+    model_config = ConfigDict(extra="forbid", str_strip_whitespace=True, json_schema_extra=partial(
+        require_one_field, testFiles=nonempty_array, browserChecks=nonnullable,
+    ))
+
+    title: NonBlankText
+    criteria: list[NonBlankText] = Field(min_length=1)
+    testFiles: list[TestPath] = Field(
+        description=f"Unique Node test paths ending in {TEST_FILE_SUFFIX}. Empty for browser-only features.",
+    )
+    implementationFiles: list[NonBlankText] = Field(
         min_length=1, description="Unique project-relative application paths. Exclude tests and managed dependency files.",
     )
-    relatedFiles: list[str] = Field(default_factory=list, description="Project-relative context paths.")
-    publicInterface: str | None = Field(
-        default=None, min_length=1,
+    relatedFiles: list[NonBlankText] = Field(default_factory=list, description="Project-relative context paths.")
+    publicInterface: NonBlankText | None = Field(
+        default=None,
         description="Public exports, signatures or DOM selectors this feature reads, preserves or adds.",
     )
     browserChecks: BrowserChecks | None = None
@@ -38,7 +47,7 @@ class Feature(BaseModel):
 class Plan(BaseModel):
     model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
 
-    spec: str = Field(min_length=1)
+    spec: NonBlankText
     features: list[Feature] = Field(min_length=1)
     browserApp: bool = Field(default=False, description="True when the user needs a browser page.")
 

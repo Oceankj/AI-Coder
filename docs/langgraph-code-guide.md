@@ -274,11 +274,15 @@ worker `instructions` in the task message and the Pydantic class in LangChain's
 `response_format`. All adapters use `ProviderStrategy` through the gateway.
 Codex submits a native output schema, Groq submits strict `response_format`,
 and Gemini submits a JSON response schema. Structured calls with role tools
-can return a tool request in the JSON output. LangChain executes the requested
-tool and continues with the result as context. If Groq rejects this combined JSON
+return one `reply` containing either the final `content` or a nonempty tool
+request list. LangChain executes requested tools and continues with the results
+as context. If Groq rejects this combined JSON
 schema, its adapter retries once with the final role schema. LangChain returns a validated
-`structured_response` before the runtime applies the output. An invalid
-handoff pauses the run. Creating a role object makes no model request and
+`structured_response` before the runtime applies the output. The Planner schema
+requires a Node test target or at least one browser check. Tester diagnosis uses
+separate decision lists for Red and Green. The backend checks the exact UTF-8
+byte count, workspace paths, unique targets, and runner evidence locally.
+An invalid handoff pauses the run. Creating a role object makes no model request and
 opens no MCP connection. Each invocation has its own conversation and budget. It never reads
 `assessment`, `taskFeature` or other model input to infer recording metadata.
 The workflow supplies `TaskRecord` separately to enrich lifecycle records.

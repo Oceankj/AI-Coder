@@ -72,10 +72,10 @@ def _structured_output_error(schema, error):
         source = source.__cause__
     if isinstance(source, ValidationError):
         issue = source.errors(include_input=False, include_context=False)[0]
-        location = issue["loc"]
-        field = location[0] if location and location[0] in schema.model_fields else None
-        if field:
-            return f"{schema.__name__}.{field} failed validation ({issue['type']})."
+        location = issue["loc"][:-1] if issue["type"] == "extra_forbidden" else issue["loc"]
+        if location and location[0] in schema.model_fields:
+            path = "".join(f"[{part}]" if isinstance(part, int) else f".{part}" for part in location)
+            return f"{schema.__name__}{path} failed validation ({issue['type']})."
         return f"{schema.__name__} response failed validation ({issue['type']})."
     return f"{schema.__name__} response failed validation ({type(error).__name__})."
 

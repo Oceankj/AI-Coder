@@ -2,19 +2,29 @@
 # Student ID: 85768427
 """Bounded LangChain tools and structured file responses."""
 
+from typing import Annotated
+
 from langchain_core.tools import StructuredTool, tool
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 from ai_coder.mcp.tools.files import MAX_FILE_BYTES, FileTools
 from ai_coder.mcp.tools.scope import ToolScope
+from ai_coder.structured_types import NonBlankText
 from ai_coder.workspaces.environment import PACKAGE_NAME, PackageRequested
 
 
 class FileContent(BaseModel):
     model_config = ConfigDict(extra="forbid")
-    content: str = Field(
-        min_length=1, description=f"Complete nonblank text of the single target file, at most {MAX_FILE_BYTES} UTF-8 bytes.",
+    content: NonBlankText = Field(
+        description=f"Complete nonblank text of the single target file, at most {MAX_FILE_BYTES} UTF-8 bytes.",
     )
+
+    @field_validator("content")
+    @classmethod
+    def validate_size(cls, content: str) -> str:
+        if len(content.encode("utf-8")) > MAX_FILE_BYTES:
+            raise ValueError(f"File content exceeds {MAX_FILE_BYTES} UTF-8 bytes.")
+        return content
 
 
 class FileSnapshot(BaseModel):
@@ -25,10 +35,8 @@ class FileSnapshot(BaseModel):
 
 def package_request_tool(test_packages, approved_packages):
     @tool("requestPackage")
-    async def request_package(name: str) -> str:
+    async def request_package(name: Annotated[str, Field(pattern=PACKAGE_NAME.pattern)]) -> str:
         """Request one essential missing npm package by registry name, without a version or subpath."""
-        if not PACKAGE_NAME.fullmatch(name):
-            return "Supply one npm registry package name, without a version or subpath."
         if name in approved_packages:
             return f"{name}@{approved_packages[name]} is already approved."
         if name in test_packages:
@@ -64,7 +72,7 @@ def file_read_tool(storage, context, role, budget):
     files = FileTools(ToolScope(storage, context, role))
 
     @tool("readFile")
-    async def read_file(path: str) -> str:
+    async def read_file(path: NonBlankText) -> str:
         """Read essential context missing from the task through the role's file permissions."""
         budget.use_tool()
         try:

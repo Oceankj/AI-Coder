@@ -25,17 +25,17 @@ def structured_gemini(provider):
     def generate(**kwargs):
         response = provider(**kwargs)
         schema = kwargs["config"].response_json_schema or {}
-        if "requests" in schema.get("properties", {}):
+        if "reply" in schema.get("properties", {}):
             content = response.candidates[0].content
             part = content.parts[0]
             if call := part.function_call:
-                result = {"content": None, "requests": [{"name": call.name, "arguments": call.args}]}
+                result = {"requests": [{"name": call.name, "arguments": call.args}]}
             else:
                 try:
-                    result = {"content": json.loads(part.text), "requests": []}
+                    result = {"content": json.loads(part.text)}
                 except (TypeError, ValueError):
                     return response
-            content.parts = [types.Part(text=json.dumps(result))]
+            content.parts = [types.Part(text=json.dumps({"reply": result}))]
         return response
     return generate
 

@@ -33,7 +33,7 @@ def reply(content=None, *, tool=None, arguments=None):
 
 def structured_reply(content):
     arguments = json.loads(content)
-    return reply(content if "features" in arguments else json.dumps({"content": arguments, "requests": []}))
+    return reply(content if "features" in arguments else json.dumps({"reply": {"content": arguments}}))
 
 
 @pytest.mark.parametrize("stage,node", [("Tester author.", "tests"), ("Coder.", "code")])
@@ -160,7 +160,7 @@ def test_workspace_chat_runs_red_green_via_groq(settings, monkeypatch, browser_t
             format = payload["response_format"]
             assert format["type"] == "json_schema"
             assert format["json_schema"]["strict"] is True
-            expected = {"spec", "features", "browserApp"} if instructions.startswith("Planner.") else {"content", "requests"}
+            expected = {"spec", "features", "browserApp"} if instructions.startswith("Planner.") else {"reply"}
             assert format["json_schema"]["schema"]["properties"].keys() == expected
             assert "tools" not in payload
         for definition in payload.get("tools", []):
@@ -222,7 +222,7 @@ def test_tester_repeated_read_errors_stop_before_quota_is_drained(settings, monk
         structured_reply(json.dumps({"spec": "Create index.html and todo tests.", "features": [
             planned_feature("Todo", ["Adding an item displays it."], tests=["todo.test.js"], implementation=["index.html"]),
         ]})),
-        *(reply(json.dumps({"content": None, "requests": [{"name": "readFile", "arguments": {"path": "index.html"}}]})) for _ in range(3)),
+        *(reply(json.dumps({"reply": {"requests": [{"name": "readFile", "arguments": {"path": "index.html"}}]}})) for _ in range(3)),
     ])
     monkeypatch.setattr(httpx.AsyncClient, "post", transport)
     app = create_app(replace(settings, groq_api_key="fixture", groq_model="openai/gpt-oss-20b"))
@@ -361,7 +361,7 @@ def test_native_schema_rejection_retries_once_with_final_schema(monkeypatch):
         tools=tools, response_schema=FileContent.model_json_schema(),
     ))
     first, second = [call.kwargs["json"] for call in transport.await_args_list]
-    assert first["response_format"]["json_schema"]["schema"]["properties"].keys() == {"content", "requests"}
+    assert first["response_format"]["json_schema"]["schema"]["properties"].keys() == {"reply"}
     assert second["response_format"]["json_schema"]["schema"]["properties"].keys() == {"content"}
     assert all("tools" not in payload for payload in (first, second))
     assert result["usage"]["apiCalls"] == 2

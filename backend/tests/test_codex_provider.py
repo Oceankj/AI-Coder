@@ -306,11 +306,11 @@ def test_codex_native_role_output_and_tool_use_share_the_gateway(settings, monke
     ))
     gateway = app.state.llm
     adapter = gateway._adapters[Provider.CODEX]
-    tool_turn = {"content": None, "tool_calls": [{"name": "readFile", "arguments": {"path": "old.test.js"}}]}
-    final_turn = {"tool_calls": [], "content": {"spec": "Addition", "browserApp": False, "features": [{
+    tool_turn = {"reply": {"tool_calls": [{"name": "readFile", "arguments": {"path": "old.test.js"}}]}}
+    final_turn = {"reply": {"content": {"spec": "Addition", "browserApp": False, "features": [{
         "title": "Add", "criteria": ["Adds integers"], "testFiles": ["add.test.js"],
         "implementationFiles": ["add.cjs"], "relatedFiles": None, "browserChecks": None, "publicInterface": None,
-    }]}}
+    }]}}}
     turns = script_process(adapter, monkeypatch, event_stream(tool_turn), event_stream(final_turn))
 
     @tool("readFile")
@@ -328,7 +328,7 @@ def test_codex_native_role_output_and_tool_use_share_the_gateway(settings, monke
     for (schema, _), reply in zip(turns, [tool_turn, final_turn], strict=True):
         validator = Draft202012Validator(schema)
         assert validator.is_valid(reply)
-        assert not validator.is_valid({"tool_calls": [], "content": json.dumps(final_turn["content"])})
+        assert not validator.is_valid({"reply": {"content": json.dumps(final_turn["reply"]["content"])}})
     assert turns[1][1]["conversation"][-1]["content"] == "Existing test."
     archive = [json.loads(line)["response"]["content"]
                for line in settings.llm_response_path.read_text().splitlines()]
@@ -350,7 +350,7 @@ def test_codex_rejected_file_batch_response_is_saved_for_the_run(settings, monke
     run = storage.create_run(workspace.id, "Build two files", [], provider=Provider.CODEX)
     context = RunContext(workspace.id, run.id)
     runner = TDDRun(storage, gateway, settings, context)
-    reply = {"content": {"files": [{"content": "export const archived = true;"}]}, "tool_calls": []}
+    reply = {"reply": {"content": {"files": [{"content": "export const archived = true;"}]}}}
     script_process(gateway._adapters[Provider.CODEX], monkeypatch, event_stream(reply))
 
     state = {"index": 0, "spec": "Build two files", "features": [

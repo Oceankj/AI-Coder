@@ -19,9 +19,9 @@ from ai_coder.agents.tools import FileSnapshot
 from ai_coder.agents.tester import Assessment, Decision, Tester
 from ai_coder.llm.errors import LLMError
 from ai_coder.models import RUN_STOP_REQUESTED, AgentRole, TaskFeature
-from ai_coder.mcp.tools.files import MAX_FILE_BYTES, FileTools
+from ai_coder.mcp.tools.files import FileTools
 from ai_coder.mcp.tools.scope import ToolScope
-from ai_coder.workspaces.browser import BROWSER_STARTER_FILES, has_unimplemented_browser_entry, seed_browser_project
+from ai_coder.workspaces.browser import BROWSER_STARTER_FILES, seed_browser_project
 from ai_coder.workspaces.browser_checks import BROWSER_CHECK_COMMAND, BrowserChecks, run_browser_checks
 from ai_coder.workspaces.checks import IMPORT_SCOPE_CHECK, SYNTAX_FAILURE, run_checks
 from ai_coder.workspaces.environment import (
@@ -245,9 +245,6 @@ class TDDRun:
             return "pause", assessment
         if decision == Decision.TEST_INVALID:
             return "tests", assessment
-        if phase == "Green" and decision == Decision.EXPECTED_FAILURE:
-            assessment = Assessment(decision=Decision.IMPLEMENTATION_DEFECT, reason=assessment.reason)
-            decision = assessment.decision
         if phase == "Red" and decision == Decision.ALREADY_PASSING and TDDRun.passed(state):
             return "advance", assessment
         if (
@@ -366,13 +363,6 @@ class TDDRun:
                 task,
                 phase=phase, task_record=self.task_record(state),
             )
-            if (
-                phase == "Red" and assessment.decision == Decision.IMPLEMENTATION_DEFECT
-                and state.get("browser_starter")
-                and "app.js" in state["features"][state["index"]]["implementationFiles"]
-                and has_unimplemented_browser_entry(self.storage.project_dir(self.ctx))
-            ):
-                assessment = Assessment(decision=Decision.EXPECTED_FAILURE, reason=assessment.reason)
         route, assessment = self.route_assessment(assessment, state, phase)
         # A failed test hook can be an incomplete test setup. Give the Tester
         # one chance to repair it; an ordinary requirement blocker still pauses.
@@ -493,8 +483,6 @@ class TDDRun:
         return task
 
     def write_output(self, files, path, result, written_paths):
-        if not result.content.strip() or len(result.content.encode("utf-8")) > MAX_FILE_BYTES:
-            raise AgentExecutionError("File output is empty or oversized.")
         try:
             files.write_file(path, result.content)
         except (OSError, ValueError) as error:

@@ -2,12 +2,14 @@
 
 import asyncio
 from datetime import datetime, timezone
-from typing import NamedTuple
+from functools import partial
+from typing import Annotated, NamedTuple
 from urllib.parse import unquote, urlsplit
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from ai_coder.models import format_timestamp
+from ai_coder.structured_types import NonBlankText, nonempty_array, require_one_field
 from ai_coder.workspaces.preview import PROJECT_CONTENT_POLICY, public_project_asset
 from ai_coder.workspaces.service import validate_relative_path
 
@@ -25,15 +27,19 @@ class BrowserObservation(NamedTuple):
 class ComputedStyleCheck(BaseModel):
     model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
 
-    selector: str = Field(min_length=1, description="CSS selector for an element on index.html.")
-    property: str = Field(min_length=1, description="CSS property in kebab-case, such as white-space.")
-    allowedValues: list[str] = Field(min_length=1, description="Accepted computed values. Allow equivalent layouts.")
+    selector: NonBlankText = Field(description="CSS selector for an element on index.html.")
+    property: NonBlankText = Field(description="CSS property in kebab-case, such as white-space.")
+    allowedValues: list[NonBlankText] = Field(min_length=1, description="Accepted computed values. Allow equivalent layouts.")
 
 
 class BrowserChecks(BaseModel):
-    model_config = ConfigDict(extra="forbid")
+    model_config = ConfigDict(extra="forbid", json_schema_extra=partial(
+        require_one_field, stylesheets=nonempty_array, computedStyles=nonempty_array,
+    ))
 
-    stylesheets: list[str] = Field(default_factory=list, description="Local .css files index.html must load.")
+    stylesheets: list[Annotated[str, Field(pattern=r"\.css$")]] = Field(
+        default_factory=list, description="Local .css files index.html must load.",
+    )
     computedStyles: list[ComputedStyleCheck] = Field(default_factory=list)
 
     @model_validator(mode="after")
@@ -41,8 +47,7 @@ class BrowserChecks(BaseModel):
         if not (self.stylesheets or self.computedStyles):
             raise ValueError("Supply at least one browser check or omit browserChecks.")
         for path in self.stylesheets:
-            if not validate_relative_path(path).endswith(".css"):
-                raise ValueError("Browser stylesheet checks require a local .css path.")
+            validate_relative_path(path)
         return self
 
 

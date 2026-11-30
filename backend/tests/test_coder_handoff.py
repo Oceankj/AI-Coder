@@ -8,6 +8,7 @@ from dataclasses import replace
 from unittest.mock import AsyncMock
 
 import pytest
+from pydantic import ValidationError
 from fastapi.testclient import TestClient
 from google.genai.models import AsyncModels
 
@@ -89,7 +90,7 @@ def test_test_read_failure_blocks_instead_of_hiding_evidence(coder_run):
 
 def test_invalid_file_content_does_not_write_the_target(coder_run):
     files = FileTools(ToolScope(coder_run.storage, coder_run.ctx, AgentRole.CODER))
-    with pytest.raises(AgentExecutionError, match="output is empty"):
+    with pytest.raises(ValidationError, match="pattern"):
         coder_run.write_output(files, "add.cjs", FileContent(content=" "), [])
     assert not (files.scope.project_dir / "add.cjs").exists()
 
@@ -270,7 +271,7 @@ def test_coder_receives_tests_through_gateway_and_keeps_repair_records(settings,
             if diagnosing:
                 assert {"decision", "reason"} == properties.keys()
             else:
-                assert {"content", "requests"} == properties.keys()
+                assert {"reply"} == properties.keys()
                 assert "readFile" in config.system_instruction
             assert "outputFormat" not in task
             if diagnosing:
@@ -395,7 +396,7 @@ def test_browser_starter_follows_the_plan_and_preserves_workspace_files(
                     "test('adds', async () => assert.equal((await import('./app.js')).add(1, 2), 3));"
                 })
         elif prompt.startswith("Tester diagnosis (Red)") and scenario == "new_browser":
-            part.text = json.dumps({"decision": "implementation_defect", "reason": "The starter lacks add."})
+            part.text = json.dumps({"decision": "expected_failure", "reason": "The starter lacks add."})
         elif prompt.startswith("Coder."):
             coder_inputs.append(task)
             source = ("export const add = (a, b) => a + b;" if scenario == "new_browser"
