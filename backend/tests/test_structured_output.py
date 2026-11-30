@@ -13,32 +13,45 @@ from ai_coder.agents.tools import FileContent
 from ai_coder.llm.structured_output import InvalidToolReply, NativeStructuredRequest, parse_tool_reply, tool_reply_schema
 
 
-@pytest.mark.parametrize(("test_files", "browser_checks", "valid"), [
-    (["app.test.js"], None, True),
-    (["app.test.js"], {"stylesheets": None, "computedStyles": None}, False),
-    ([], None, False),
-    ([], {"stylesheets": ["styles.css"], "computedStyles": None}, True),
-    ([], {"stylesheets": ["app.js"], "computedStyles": None}, False),
-    (["app.test.cjs"], None, False),
+@pytest.mark.parametrize(("checks", "valid"), [
+    ({"testFiles": ["app.test.js"]}, True),
+    ([], False),
+    ([{"nodeTest": {"testFile": "app.test.js"}}], False),
+    ({"testFiles": ["app.test.js"], "stylesheet": "styles.css"}, False),
+    ({"stylesheets": ["styles.css"]}, True),
+    ({"testFiles": ["app.test.js"], "stylesheets": ["styles.css"]}, True),
+    ({"computedStyles": [{"selector": "#output", "property": "color", "allowedValues": ["green"]}]}, True),
+    ({"stylesheets": ["app.js"]}, False),
+    ({"testFiles": ["app.test.cjs"]}, False),
 ])
-def test_plan_provider_schema_matches_check_requirements(test_files, browser_checks, valid):
+def test_plan_provider_schema_matches_check_requirements(checks, valid):
     request = NativeStructuredRequest(Plan.model_json_schema(), None)
+    if isinstance(checks, dict):
+        checks = {"testFiles": [], "stylesheets": [], "computedStyles": [], **checks}
     plan = {"spec": "Show the output.", "browserApp": True, "features": [{
-        "title": "Output", "criteria": ["Output is visible."], "testFiles": test_files,
+        "title": "Output", "criteria": ["Output is visible."], "checks": checks,
         "implementationFiles": ["app.js"], "relatedFiles": None,
-        "publicInterface": None, "browserChecks": browser_checks,
+        "publicInterface": None,
     }]}
     assert Draft202012Validator(request.schema).is_valid(plan) is valid
     if valid:
-        Plan.model_validate_json(request.output(json.dumps(plan))["message"]["content"])
+        parsed = Plan.model_validate_json(request.output(json.dumps(plan))["message"]["content"])
+        handoff = parsed.features[0].to_handoff()
+        assert handoff["testFiles"] == checks["testFiles"]
+        assert "checks" not in handoff
 
 
-def test_planner_rejects_duplicate_paths_locally():
+@pytest.mark.parametrize(("tests", "reason"), [
+    ([], "at least one test or browser check"),
+    (["app.test.js", "app.test.js"], "testFiles must be unique"),
+])
+def test_planner_validates_check_lists_locally(tests, reason):
     plan = Plan.model_validate({"spec": "Add.", "features": [{
         "title": "Add", "criteria": ["Adds two numbers."],
-        "testFiles": ["app.test.js", "app.test.js"], "implementationFiles": ["app.js"],
+        "checks": {"testFiles": tests, "stylesheets": [], "computedStyles": []},
+        "implementationFiles": ["app.js"],
     }]})
-    with pytest.raises(AgentExecutionError, match="testFiles must be unique"):
+    with pytest.raises(AgentExecutionError, match=reason):
         _validate_plan(plan, limit=1, pending_count=None, existing_files=[])
 
 

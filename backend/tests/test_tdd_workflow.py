@@ -303,10 +303,8 @@ def test_legacy_acceptance_checkpoint_finishes_without_replaying_features(settin
         assert fixture_prompt(**generate.await_args.kwargs).startswith("Coordinator report.")
 
 
-@pytest.mark.parametrize(("source", "approve"), [
-    ("tool", True), ("missing_import", True), ("tool", False),
-])
-def test_package_request_requires_the_users_actual_approval(settings, monkeypatch, source, approve):
+@pytest.mark.parametrize("approve", [True, False])
+def test_package_request_requires_the_users_actual_approval(settings, monkeypatch, approve):
     provider = ScriptedGemini()
     install = AsyncMock(return_value="Workspace npm dependencies installed.")
     monkeypatch.setattr("ai_coder.orchestration.tdd.install_approved_packages", install)
@@ -320,25 +318,19 @@ def test_package_request_requires_the_users_actual_approval(settings, monkeypatc
             return types.GenerateContentResponse(
                 candidates=[types.Candidate(content=types.Content(role="model", parts=[part]))]
             )
-        if (prompt.startswith("Tester author.") and source == "tool"
-                and not install.await_count and "user declined jsdom" not in kwargs["contents"][0].parts[0].text):
-            part = provider.tool("requestPackage", {"name": "jsdom"})
-            return types.GenerateContentResponse(
-                candidates=[types.Candidate(content=types.Content(role="model", parts=[part]))]
-            )
         reply = provider(**kwargs)
         part = reply.candidates[0].content.parts[0]
-        if prompt.startswith("Tester author.") and source == "missing_import" and part.text:
+        if (prompt.startswith("Tester author.") and part.text
+                and "user declined jsdom" not in kwargs["contents"][0].parts[0].text):
             part.text = json.dumps({"content": "require('jsdom');\n" + json.loads(part.text)["content"]})
         return reply
 
-    if source == "missing_import":
-        async def install_fake(project, packages, **_):
-            assert packages == {"jsdom": "26.1.0"}
-            module = project / "node_modules" / "jsdom"
-            module.mkdir(parents=True)
-            (module / "index.js").write_text("module.exports = {};")
-        install.side_effect = install_fake
+    async def install_fake(project, packages, **_):
+        assert packages == {"jsdom": "26.1.0"}
+        module = project / "node_modules" / "jsdom"
+        module.mkdir(parents=True)
+        (module / "index.js").write_text("module.exports = {};")
+    install.side_effect = install_fake
 
     monkeypatch.setattr(AsyncModels, "generate_content", AsyncMock(side_effect=structured_gemini(generate)))
     app = create_app(replace(settings, gemini_api_key="fixture"))

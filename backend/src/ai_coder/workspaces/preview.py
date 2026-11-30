@@ -120,9 +120,9 @@ class WorkspacePreviews:
         """Return the site's local origin once its entry point exists."""
         project = workspace.resolve() / "project"
         entry = project / "index.html"
-        if project.is_symlink() or entry.is_symlink() or not entry.is_file():
-            return None
         with self._lock:
+            if project.is_symlink() or entry.is_symlink() or not entry.is_file():
+                return None
             if project not in self._servers:
                 self._servers[project] = self._start(project)
             return f"http://{LOOPBACK}:{self._servers[project].server_port}/"
@@ -157,6 +157,13 @@ class WorkspacePreviews:
             server.server_close()
             raise
         return server
+
+    def close_workspace(self, workspace: Path) -> None:
+        with self._lock:
+            server = self._servers.pop(workspace.resolve() / "project", None)
+        if server is not None:
+            server.shutdown()
+            server.server_close()
 
     def close(self):
         """Stop active preview listeners before the backend exits."""

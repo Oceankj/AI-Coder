@@ -14,7 +14,7 @@ from langchain_core.tools import tool
 
 import pytest
 
-from scripted_gemini import planned_feature
+from scripted_gemini import planned_feature, planner_wire
 from ai_coder.agents import runtime as runtime_module
 from ai_coder.agents.planner import Planner
 from ai_coder.agents.runtime import (
@@ -34,7 +34,7 @@ class ScriptedGateway:
     async def complete(self, history, **options):
         self.calls.append((history, options))
         return {
-            "message": {"content": json.dumps({"spec": "Add integers", "features": [planned_feature()]})},
+            "message": {"content": json.dumps(planner_wire({"spec": "Add integers", "features": [planned_feature()]}))},
             "usage": {"inputTokens": 2, "outputTokens": 3, "totalTokens": 5},
             "model": "fixture", "resolvedModel": "fixture", "timing": {},
         }

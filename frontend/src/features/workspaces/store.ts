@@ -79,13 +79,28 @@ export function createWorkspaceStore() {
       }
     }
   }
-  function select(workspace: CanvasWorkspace) {
+  function select(workspace?: CanvasWorkspace) {
     artifactRequest.cancel();
     if (active) active.loading = false;
     active = workspace;
     emit("selection", workspace);
     // Always revalidate on selection; never assume a workspace's run is permanent.
     void refresh();
+  }
+  async function remove(workspace: CanvasWorkspace) {
+    await api.removeWorkspace(workspace.id);
+    const index = workspaces.indexOf(workspace);
+    if (index < 0) return;
+    const reload = listLoading;
+    listRequest.cancel();
+    listLoading = false;
+    watchers.get(workspace.id)?.();
+    watchers.delete(workspace.id);
+    observedRuns.delete(workspace.id);
+    workspaces.splice(index, 1);
+    if (active === workspace) select(workspaces[index] ?? workspaces[index - 1]);
+    else emit("list");
+    if (reload) void load();
   }
   function add(summary: WorkspaceSummary) {
     let workspace = workspaces.find((item) => item.id === summary.id);
@@ -148,6 +163,7 @@ export function createWorkspaceStore() {
     },
     select,
     add,
+    remove,
     load,
     refresh,
     pause,

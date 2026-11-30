@@ -2,13 +2,29 @@
 # Student ID: 85768427
 """Check the generated preview's origin, asset scope and storage stability."""
 
-from urllib.error import HTTPError
+from urllib.error import HTTPError, URLError
 from urllib.request import Request, urlopen
 
 import pytest
 from fastapi.testclient import TestClient
 
 from ai_coder.main import create_app
+
+
+def test_removing_workspace_closes_its_preview(settings):
+    with TestClient(create_app(settings)) as client:
+        workspace = client.post("/api/workspaces", json={"name": "Remove preview"}).json()
+        project = settings.workspaces_root / workspace["id"] / "project"
+        (project / "index.html").write_text("<h1>Preview</h1>")
+        route = f"/api/workspaces/{workspace['id']}"
+        preview = client.get(f"{route}/preview").json()["url"]
+        with urlopen(preview, timeout=3) as response:
+            assert response.status == 200
+
+        assert client.delete(route).status_code == 204
+        with pytest.raises(URLError) as error:
+            urlopen(preview, timeout=3)
+        assert isinstance(error.value.reason, ConnectionRefusedError)
 
 
 def test_preview_exists_only_after_entry_point_and_serves_its_workspace(settings, tmp_path):

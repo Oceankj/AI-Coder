@@ -574,7 +574,7 @@ export function createChatPanel(initial?: CanvasWorkspace) {
       }
     });
   }
-  function selectWorkspace(next: ChatSession) {
+  function selectWorkspace(next: ChatSession = general) {
     workspace = next;
     project.textContent = workspace.name;
     project.title = workspace.name;

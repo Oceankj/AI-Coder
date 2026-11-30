@@ -12,6 +12,7 @@ and download. The chat Coordinator starts runs.
 """
 from __future__ import annotations
 
+import asyncio
 import re
 from pathlib import Path
 from typing import Any
@@ -32,7 +33,7 @@ from ai_coder.api.schemas import (
 )
 from ai_coder.config import REPO_ROOT
 from ai_coder.models import RunContext, RunRecord, WorkspaceRecord
-from ai_coder.storage.repository import FileStorage
+from ai_coder.storage.repository import FileStorage, WorkspaceBusyError
 from ai_coder.workspaces.service import InvalidPathError, resolve_project_path
 
 router = APIRouter(prefix="/api")
@@ -117,6 +118,19 @@ async def get_workspace(request: Request, workspace_id: str) -> WorkspaceDetail:
     if record is None:
         raise not_found()
     return to_detail(request, record)
+
+
+@router.delete("/workspaces/{workspace_id}", status_code=204)
+async def remove_workspace(request: Request, workspace_id: str) -> Response:
+    storage = storage_of(request)
+    try:
+        removed = await storage.remove_workspace(workspace_id)
+    except WorkspaceBusyError:
+        raise ApiError(409, "WORKSPACE_BUSY", "Stop generation before removing this workspace.") from None
+    if not removed:
+        raise not_found()
+    await asyncio.to_thread(request.app.state.previews.close_workspace, storage.workspace_dir(workspace_id))
+    return Response(status_code=204)
 
 
 @router.get("/workspaces/{workspace_id}/preview")

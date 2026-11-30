@@ -7,7 +7,7 @@ from typing import Literal
 
 from pydantic import BaseModel, ConfigDict
 
-from ai_coder.agents.tools import FileContent, package_request_tool
+from ai_coder.agents.tools import FileContent, has_omitted_file_context
 from ai_coder.models import AgentRole
 from ai_coder.structured_types import NonBlankText
 
@@ -46,6 +46,7 @@ class Tester:
         self.runtime = runtime
 
     async def write_cases(self, task, *, apply_output, task_record=None):
+        can_read_omissions = has_omitted_file_context(task)
         browser = (
             " For DOM tests, use jsdom and the planned initializer and selectors. Use an explicit origin "
             "for localStorage. Reset the module between independent tests and restore storage for a reload test. "
@@ -59,11 +60,9 @@ class Tester:
             "The workflow checks browserChecks separately. Use Node tests for the remaining behavior. "
             "Do not use laterImplementationFiles, including via dynamic import or require. "
             "Register each case in this test file unconditionally. Trigger the behavior under test and "
-            "fail if its handler is missing. Use readFile only for tests or package.json. "
-            "Use approvedPackages or testPackages and requestPackage for an essential missing dependency."
-            + browser,
-            stage="Tester author",
-            tools=[package_request_tool(task.get("testPackages", {}), task.get("approvedPackages", {}))], use_file_tools=True,
+            "fail if its handler is missing. Use approvedPackages or testPackages for dependencies."
+            + browser + (" Use readFile only for essential files marked omitted." if can_read_omissions else ""),
+            stage="Tester author", use_file_tools=can_read_omissions,
             schema=FileContent, apply_output=apply_output, task_record=task_record,
         )
 

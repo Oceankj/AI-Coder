@@ -13,9 +13,9 @@ from ai_coder.agents.music_tools import youtube_search_tool
 from ai_coder.agents.planning_context import planner_files
 from ai_coder.agents.runtime import AgentExecutionError
 from ai_coder.models import AgentRole
-from ai_coder.structured_types import NonBlankText, nonempty_array, nonnullable, require_one_field
+from ai_coder.structured_types import NonBlankText
 from ai_coder.workspaces.browser import BROWSER_STARTER_FILES
-from ai_coder.workspaces.browser_checks import BrowserChecks
+from ai_coder.workspaces.browser_checks import ComputedStyleCheck, StylesheetPath
 from ai_coder.workspaces.permissions import TEST_FILE_SUFFIX, can_write
 from ai_coder.workspaces.service import InvalidPathError, validate_relative_path
 
@@ -23,15 +23,21 @@ from ai_coder.workspaces.service import InvalidPathError, validate_relative_path
 TestPath = Annotated[str, Field(json_schema_extra={"pattern": escape(TEST_FILE_SUFFIX) + "$"})]
 
 
+class FeatureChecks(BaseModel):
+    model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
+
+    testFiles: list[TestPath] = Field(description="Node test files that verify feature behavior.")
+    stylesheets: list[StylesheetPath] = Field(description="Local CSS files that must load on index.html.")
+    computedStyles: list[ComputedStyleCheck] = Field(description="Objective CSS requirements on index.html.")
+
+
 class Feature(BaseModel):
-    model_config = ConfigDict(extra="forbid", str_strip_whitespace=True, json_schema_extra=partial(
-        require_one_field, testFiles=nonempty_array, browserChecks=nonnullable,
-    ))
+    model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
 
     title: NonBlankText
     criteria: list[NonBlankText] = Field(min_length=1)
-    testFiles: list[TestPath] = Field(
-        description=f"Unique Node test paths ending in {TEST_FILE_SUFFIX}. Empty for browser-only features.",
+    checks: FeatureChecks = Field(
+        description="Use [] for unused check types. Include at least one test or browser check per feature.",
     )
     implementationFiles: list[NonBlankText] = Field(
         min_length=1, description="Unique project-relative application paths. Exclude tests and managed dependency files.",
@@ -41,7 +47,17 @@ class Feature(BaseModel):
         default=None,
         description="Public exports, signatures or DOM selectors this feature reads, preserves or adds.",
     )
-    browserChecks: BrowserChecks | None = None
+
+    @property
+    def has_browser_checks(self) -> bool:
+        return bool(self.checks.stylesheets or self.checks.computedStyles)
+
+    def to_handoff(self) -> dict:
+        handoff = self.model_dump(exclude={"checks"}, exclude_none=True)
+        handoff["testFiles"] = self.checks.testFiles
+        if self.has_browser_checks:
+            handoff["browserChecks"] = self.checks.model_dump(exclude={"testFiles"})
+        return handoff
 
 
 class Plan(BaseModel):
@@ -53,7 +69,7 @@ class Plan(BaseModel):
 
     @property
     def is_browser_app(self):
-        return self.browserApp or any(feature.browserChecks for feature in self.features) or any(
+        return self.browserApp or any(feature.has_browser_checks for feature in self.features) or any(
             path.lower().endswith(".html") for feature in self.features for path in feature.implementationFiles
         )
 
@@ -65,18 +81,19 @@ def _validate_plan(plan: Plan, *, limit: int, pending_count: int | None, existin
         raise AgentExecutionError(f"Planner must return exactly {pending_count} pending features in order.")
     available_paths = set(existing_files)
     for feature in plan.features:
-        available_paths.update(feature.testFiles)
+        available_paths.update(feature.checks.testFiles)
         available_paths.update(feature.implementationFiles)
     if plan.is_browser_app and "index.html" not in existing_files:
         available_paths.update(BROWSER_STARTER_FILES)
     for feature in plan.features:
-        if not (feature.testFiles or feature.browserChecks):
-            raise AgentExecutionError("Planner must assign Node test files or browser checks to each feature.")
-        if len(set(feature.testFiles)) != len(feature.testFiles):
+        test_files = feature.checks.testFiles
+        if not (test_files or feature.has_browser_checks):
+            raise AgentExecutionError(f"Planner feature {feature.title!r} requires at least one test or browser check.")
+        if len(set(test_files)) != len(test_files):
             raise AgentExecutionError("Planner testFiles must be unique per feature.")
         if len(set(feature.implementationFiles)) != len(feature.implementationFiles):
             raise AgentExecutionError("Planner implementationFiles must be unique per feature.")
-        for path in feature.testFiles:
+        for path in test_files:
             if not _plan_path(path, "testFiles").endswith(TEST_FILE_SUFFIX):
                 raise AgentExecutionError(f"Planner testFiles must end in {TEST_FILE_SUFFIX}.")
         for path in feature.implementationFiles:
@@ -86,6 +103,8 @@ def _validate_plan(plan: Plan, *, limit: int, pending_count: int | None, existin
             _plan_path(path, "relatedFiles")
             if path not in available_paths:
                 raise AgentExecutionError(f"Planner relatedFiles contains an unknown path: {path!r}.")
+        for path in feature.checks.stylesheets:
+            _plan_path(path, "stylesheets")
     if plan.is_browser_app and "index.html" not in existing_files:
         planned = {path for feature in plan.features for path in feature.implementationFiles}
         if "app.js" not in {*existing_files, *planned} and "index.html" not in planned:
@@ -124,7 +143,7 @@ class Planner:
             instructions="Planner. Cover the request in "
             + (f"exactly {pending_count} ordered features. " if pending_count is not None else f"at most {limit} ordered features. ")
             + "Use project-relative paths such as test/app.test.js, without a ./ prefix. "
-            f"Every testFiles path must end in {TEST_FILE_SUFFIX}. List unique testFiles and implementationFiles per feature. "
+            f"Every testFiles path must end in {TEST_FILE_SUFFIX}. List unique testFiles and implementationFiles paths per feature. "
             "List relatedFiles only when needed. Exclude tests and managed npm files from implementationFiles. "
             "Default to one test file per feature. Each feature must be testable using its own targets and "
             "existing or earlier dependencies. Keep UI and behavior together if the same test needs both. "
@@ -133,10 +152,9 @@ class Planner:
             "exports or selectors in publicInterface for Tester. Use .cjs or .mjs only for implementation modules "
             "when an explicit format is needed. "
             "For browser UI set browserApp and specify DOM selectors, a callable initializer and storage keys when needed. "
-            "Use browserChecks for stylesheet loading and objective computed CSS requirements on index.html. "
-            "Omit it for other criteria. "
-            "Allow equivalent computed values unless the user requires a specific style. Use an empty testFiles list "
-            "for browser-only features, and give Coder the files needed to pass each browser check. "
+            "Fill checks.testFiles for user interactions and other behavior. "
+            "Use checks.stylesheets and checks.computedStyles only for stylesheet loading and objective CSS requirements on index.html. "
+            "Use [] for unused check types. Give Coder the files needed to pass each check. "
             "Without a root index.html, the starter supplies index.html with #app, an ES module app.js, and styles.css. "
             "If neither index.html nor app.js already exists, plan at least one of those files for a browser project. "
             "Use the starter's app.js for new browser behavior, or follow the actual entry module in existing HTML. "

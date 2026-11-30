@@ -20,14 +20,33 @@ def fixture_prompt(*, contents, config, **_):
     return task_instructions(contents[0].parts[0].text) or config.system_instruction
 
 
+def planner_wire(plan):
+    """Turn fixture workflow handoffs into the Planner's provider output."""
+    features = []
+    for feature in plan["features"]:
+        feature = dict(feature)
+        browser = feature.pop("browserChecks", None) or {}
+        feature["checks"] = {
+            "testFiles": feature.pop("testFiles"),
+            "stylesheets": browser.get("stylesheets", []),
+            "computedStyles": browser.get("computedStyles", []),
+        }
+        features.append(feature)
+    return {**plan, "features": features}
+
+
 def structured_gemini(provider):
     """Serialize scripted role outputs in the native Gemini response format."""
     def generate(**kwargs):
         response = provider(**kwargs)
         schema = kwargs["config"].response_json_schema or {}
+        if not schema:
+            return response
+        content = response.candidates[0].content
+        part = content.parts[0]
+        if fixture_prompt(**kwargs).startswith("Planner.") and part.text:
+            part.text = json.dumps(planner_wire(json.loads(part.text)))
         if "reply" in schema.get("properties", {}):
-            content = response.candidates[0].content
-            part = content.parts[0]
             if call := part.function_call:
                 result = {"requests": [{"name": call.name, "arguments": call.args}]}
             else:

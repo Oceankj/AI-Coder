@@ -308,8 +308,9 @@ def test_codex_native_role_output_and_tool_use_share_the_gateway(settings, monke
     adapter = gateway._adapters[Provider.CODEX]
     tool_turn = {"reply": {"tool_calls": [{"name": "readFile", "arguments": {"path": "old.test.js"}}]}}
     final_turn = {"reply": {"content": {"spec": "Addition", "browserApp": False, "features": [{
-        "title": "Add", "criteria": ["Adds integers"], "testFiles": ["add.test.js"],
-        "implementationFiles": ["add.cjs"], "relatedFiles": None, "browserChecks": None, "publicInterface": None,
+        "title": "Add", "criteria": ["Adds integers"],
+        "checks": {"testFiles": ["add.test.js"], "stylesheets": [], "computedStyles": []},
+        "implementationFiles": ["add.cjs"], "relatedFiles": None, "publicInterface": None,
     }]}}}
     turns = script_process(adapter, monkeypatch, event_stream(tool_turn), event_stream(final_turn))
 

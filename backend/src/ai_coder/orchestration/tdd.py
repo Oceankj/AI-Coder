@@ -103,7 +103,7 @@ class TDDRun:
         plan = await Planner(self.runtime).specify(
             payload, limit=limit, existing_paths=existing_paths, project_files=context_files, task_record=TaskRecord(),
         )
-        features = [feature.model_dump(exclude_none=True) for feature in plan.features]
+        features = [feature.to_handoff() for feature in plan.features]
         if legacy:
             features = previous[:index] + [
                 {**planned, "title": original["title"], "criteria": original["criteria"]}

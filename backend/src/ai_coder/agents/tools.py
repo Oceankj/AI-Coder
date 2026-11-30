@@ -2,15 +2,12 @@
 # Student ID: 85768427
 """Bounded LangChain tools and structured file responses."""
 
-from typing import Annotated
-
 from langchain_core.tools import StructuredTool, tool
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 from ai_coder.mcp.tools.files import MAX_FILE_BYTES, FileTools
 from ai_coder.mcp.tools.scope import ToolScope
 from ai_coder.structured_types import NonBlankText
-from ai_coder.workspaces.environment import PACKAGE_NAME, PackageRequested
 
 
 class FileContent(BaseModel):
@@ -33,19 +30,10 @@ class FileSnapshot(BaseModel):
     omitted: str | None = None
 
 
-def package_request_tool(test_packages, approved_packages):
-    @tool("requestPackage")
-    async def request_package(name: Annotated[str, Field(pattern=PACKAGE_NAME.pattern)]) -> str:
-        """Request one essential missing npm package by registry name, without a version or subpath."""
-        if name in approved_packages:
-            return f"{name}@{approved_packages[name]} is already approved."
-        if name in test_packages:
-            return f"{name}@{test_packages[name]} is already available for Node tests."
-        raise PackageRequested(name)
-
-    return request_package
-
-
+def has_omitted_file_context(task: dict) -> bool:
+    """Enable readFile only when the workflow hit its context budget."""
+    snapshots = (task.get("target", {}), *task.get("tests", ()), *task.get("relatedFiles", ()))
+    return any(snapshot.get("omitted") for snapshot in snapshots)
 
 def bounded_tools(tools, budget):
     """Apply the invocation budget to injected tools such as chat run commands."""

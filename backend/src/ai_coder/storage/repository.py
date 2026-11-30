@@ -30,9 +30,12 @@ Concurrency:
 """
 from __future__ import annotations
 
+import asyncio
 import json
 import os
 import re
+import shutil
+import tempfile
 import threading
 import uuid
 import zipfile
@@ -103,6 +106,10 @@ class ProjectFile:
     size: int  # bytes
 
 
+class WorkspaceBusyError(RuntimeError):
+    """The workspace has queued or running work."""
+
+
 def is_safe_id(value: str) -> bool:
     return bool(_SAFE_ID.fullmatch(value))
 
@@ -162,6 +169,26 @@ class FileStorage:
         if not path.is_file():
             return None
         return WorkspaceRecord.model_validate(_read_json(path))
+
+    async def remove_workspace(self, workspace_id: str) -> bool:
+        if not is_safe_id(workspace_id):
+            return False
+        directory = self.workspace_dir(workspace_id)
+        if directory.is_symlink() or (runs := self.list_runs(workspace_id)) is None:
+            return False
+        if any(run.status in {"queued", "running"} for run in runs):
+            raise WorkspaceBusyError
+
+        # Detach before yielding so another request cannot start a run while
+        # the tree is being deleted. The staging parent has no metadata record.
+        staging = Path(tempfile.mkdtemp(prefix=".removed-", dir=self.root))
+        try:
+            directory.rename(staging / "workspace")
+        except OSError:
+            staging.rmdir()
+            raise
+        await asyncio.to_thread(shutil.rmtree, staging)
+        return True
 
     def approved_packages(self, context: RunContext) -> dict[str, str]:
         path = self.workspace_dir(context.workspace_id) / "approved-packages.json"

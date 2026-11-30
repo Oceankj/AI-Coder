@@ -35,6 +35,7 @@ include `/runs/{runId}`. Those IDs are checked against the caller's scope.
 | `POST /api/workspaces` | Create a project workspace | Allocate an ID, metadata, and root directory; return workspace summary |
 | `GET /api/workspaces` | Populate workspace selector | Return available workspace summaries |
 | `GET /api/workspaces/{workspaceId}` | Open a workspace | Return workspace metadata after access validation |
+| `DELETE /api/workspaces/{workspaceId}` | Remove a workspace | Permanently remove its project, run history, and packaged downloads, then close its preview. Returns `204`, or `409 WORKSPACE_BUSY` during queued or running generation. |
 | `GET /api/workspaces/{workspaceId}/runs` | View generation history | Return run summaries for this workspace |
 | `GET /api/workspaces/{workspaceId}/runs/{runId}` | View a generation result | Return status, active role, failure information, latest build/test summary, and usage totals |
 | `POST /api/workspaces/{workspaceId}/runs/{runId}/stop` | Stop the selected run | Cancel queued or running work and return the run detail. Generated files remain available. A terminal run is returned unchanged. |

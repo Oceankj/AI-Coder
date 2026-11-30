@@ -58,7 +58,7 @@ show updates that merge into the existing graph state.
   },
   {"path": "test/app.test.js"}
 ]</pre><p>Every inventoried file has a <code>path</code>. The optional <code>referencedBy</code> lists direct local references found in static ES module imports and re-exports or HTML script and stylesheet links. The optional <code>snippets</code> use one-based line numbers in the source. Up to eight files carry evidence, with up to 1,400 characters of excerpts per file. Planner can use <code>readFile</code> for more context. A current-feature revision adds <code>feature</code>, <code>previousSpec</code>, <code>previousAssessment</code>, and <code>execution</code>.</p></td>
-<td><p>Validated <code>Plan</code></p><pre>{
+<td><p>Feature handoff after validating <code>Plan</code></p><pre>{
   "spec": "Export add(a, b) from add.cjs.",
   "browserApp": false,
   "features": [
@@ -276,10 +276,15 @@ Codex submits a native output schema, Groq submits strict `response_format`,
 and Gemini submits a JSON response schema. Structured calls with role tools
 return one `reply` containing either the final `content` or a nonempty tool
 request list. LangChain executes requested tools and continues with the results
-as context. If Groq rejects this combined JSON
+as context. Tester and Coder normally receive all planned file snapshots and
+submit `FileContent` without tools. When the context budget omits a snapshot,
+they can use the role-scoped `readFile` tool to read it. Missing npm imports
+detected by the runner go through workspace package approval. If Groq rejects this combined JSON
 schema, its adapter retries once with the final role schema. LangChain returns a validated
-`structured_response` before the runtime applies the output. The Planner schema
-requires a Node test target or at least one browser check. Tester diagnosis uses
+`structured_response` before the runtime applies the output. Each Planner feature
+returns `checks` with three arrays for `testFiles`, `stylesheets` and `computedStyles`.
+The backend requires at least one entry across those arrays and groups them into
+`testFiles` and `browserChecks` for the workflow and saved runs. Tester diagnosis uses
 separate decision lists for Red and Green. The backend checks the exact UTF-8
 byte count, workspace paths, unique targets, and runner evidence locally.
 An invalid handoff pauses the run. Creating a role object makes no model request and

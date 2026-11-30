@@ -233,11 +233,13 @@ def _completion(data: dict, model: str) -> dict:
 
 def _provider_error(response: httpx.Response, metadata: dict) -> LLMError:
     status = response.status_code
-    if status == 429:
+    message = ""
+    if status in (400, 429):
         try:
             message = response.json().get("error", {}).get("message", "")
         except (ValueError, AttributeError):
-            message = ""
+            pass
+    if status == 429:
         # Keep a closed diagnostic vocabulary; never persist the raw provider body.
         dimension = next((name for name in ("tokens per day", "tokens per minute", "requests per day", "requests per minute")
                           if name in str(message).lower()), "rate limit")
@@ -247,6 +249,11 @@ def _provider_error(response: httpx.Response, metadata: dict) -> LLMError:
             if match:
                 metadata[f"rateLimit{label}"] = int(match.group(1))
     if status == 400:
+        if str(message).lower().startswith("invalid json schema for response_format"):
+            return LLMError(
+                502, "GROQ_INVALID_SCHEMA", "Groq rejected the supplied response schema.",
+                metadata={**metadata, "providerErrorType": "invalid_response_schema"},
+            )
         if _error_code(response) == "json_validate_failed":
             return LLMError(
                 502, "GROQ_SCHEMA_REJECTED",

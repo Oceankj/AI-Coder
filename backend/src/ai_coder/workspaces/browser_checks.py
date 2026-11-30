@@ -2,20 +2,20 @@
 
 import asyncio
 from datetime import datetime, timezone
-from functools import partial
 from typing import Annotated, NamedTuple
 from urllib.parse import unquote, urlsplit
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from ai_coder.models import format_timestamp
-from ai_coder.structured_types import NonBlankText, nonempty_array, require_one_field
+from ai_coder.structured_types import NonBlankText
 from ai_coder.workspaces.preview import PROJECT_CONTENT_POLICY, public_project_asset
 from ai_coder.workspaces.service import validate_relative_path
 
 BROWSER_CHECK_COMMAND = "Headless Chrome checks"
 CHECK_ORIGIN = "http://workspace.test"
 CHECK_TIMEOUT_SECONDS = 30
+StylesheetPath = Annotated[str, Field(pattern=r"\.css$")]
 
 
 class BrowserObservation(NamedTuple):
@@ -33,11 +33,9 @@ class ComputedStyleCheck(BaseModel):
 
 
 class BrowserChecks(BaseModel):
-    model_config = ConfigDict(extra="forbid", json_schema_extra=partial(
-        require_one_field, stylesheets=nonempty_array, computedStyles=nonempty_array,
-    ))
+    model_config = ConfigDict(extra="forbid")
 
-    stylesheets: list[Annotated[str, Field(pattern=r"\.css$")]] = Field(
+    stylesheets: list[StylesheetPath] = Field(
         default_factory=list, description="Local .css files index.html must load.",
     )
     computedStyles: list[ComputedStyleCheck] = Field(default_factory=list)

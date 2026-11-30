@@ -10,7 +10,7 @@ from zipfile import ZipFile
 import httpx
 import pytest
 from fastapi.testclient import TestClient
-from scripted_gemini import task_instructions, planned_feature
+from scripted_gemini import task_instructions, planned_feature, planner_wire
 
 from ai_coder.main import create_app
 from ai_coder.agents.runtime import MAX_AGENT_MODEL_CALLS
@@ -31,9 +31,11 @@ def reply(content=None, *, tool=None, arguments=None):
     })
 
 
-def structured_reply(content):
+def structured_reply(content, *, with_tools=False):
     arguments = json.loads(content)
-    return reply(content if "features" in arguments else json.dumps({"reply": {"content": arguments}}))
+    if "features" in arguments:
+        arguments = planner_wire(arguments)
+    return reply(json.dumps({"reply": {"content": arguments}} if with_tools else arguments))
 
 
 @pytest.mark.parametrize("stage,node", [("Tester author.", "tests"), ("Coder.", "code")])
@@ -160,7 +162,7 @@ def test_workspace_chat_runs_red_green_via_groq(settings, monkeypatch, browser_t
             format = payload["response_format"]
             assert format["type"] == "json_schema"
             assert format["json_schema"]["strict"] is True
-            expected = {"spec", "features", "browserApp"} if instructions.startswith("Planner.") else {"reply"}
+            expected = {"spec", "features", "browserApp"} if instructions.startswith("Planner.") else {"content"}
             assert format["json_schema"]["schema"]["properties"].keys() == expected
             assert "tools" not in payload
         for definition in payload.get("tools", []):
@@ -217,17 +219,21 @@ def test_groq_model_setting_drives_chat_and_rejects_unknown_models(settings, mon
 
 
 def test_tester_repeated_read_errors_stop_before_quota_is_drained(settings, monkeypatch, browser_test_install):
+    from ai_coder.orchestration.tdd import MAX_FILE_CONTEXT_CHARS
+
     transport = AsyncMock(side_effect=[
         reply(tool="startRun", arguments={"description": "Build a todo app", "requirements": []}),
         structured_reply(json.dumps({"spec": "Create index.html and todo tests.", "features": [
             planned_feature("Todo", ["Adding an item displays it."], tests=["todo.test.js"], implementation=["index.html"]),
-        ]})),
+        ]}), with_tools=True),
         *(reply(json.dumps({"reply": {"requests": [{"name": "readFile", "arguments": {"path": "index.html"}}]}})) for _ in range(3)),
     ])
     monkeypatch.setattr(httpx.AsyncClient, "post", transport)
     app = create_app(replace(settings, groq_api_key="fixture", groq_model="openai/gpt-oss-20b"))
     with TestClient(app) as client:
         workspace = client.post("/api/workspaces", json={"name": "Read limit"}).json()["id"]
+        project = settings.workspaces_root / workspace / "project"
+        (project / "todo.test.js").write_text("a" * (MAX_FILE_CONTEXT_CHARS + 1))
         started = client.post("/api/chat", json={
             "provider": "groq", "workspaceId": workspace,
             "messages": [{"role": "user", "content": "Build a todo app"}],
@@ -310,6 +316,15 @@ def test_groq_invalid_tool_call_is_distinguished_from_bad_request(settings, monk
             "provider": "groq", "messages": [{"role": "user", "content": "again"}],
         })
         assert second.json()["error"]["code"] == "GROQ_BAD_REQUEST"
+
+        transport.return_value = httpx.Response(400, json={"error": {
+            "message": "invalid JSON schema for response_format: private provider detail",
+        }})
+        third = client.post("/api/chat", json={
+            "provider": "groq", "messages": [{"role": "user", "content": "again"}],
+        })
+        assert third.json()["error"]["code"] == "GROQ_INVALID_SCHEMA"
+        assert "private" not in third.text + settings.llm_record_path.read_text()
 
 
 def test_tool_call_format_retry_is_counted(settings, monkeypatch):

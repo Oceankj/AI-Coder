@@ -18,13 +18,13 @@ from ai_coder.agents.tester import Tester as RoleTester
 from ai_coder.main import create_app
 from ai_coder.models import AgentRole, RunContext
 from ai_coder.agents.runtime import AgentExecutionError
-from ai_coder.agents.tools import FileContent, package_request_tool
+from ai_coder.agents.tools import FileContent
 from ai_coder.mcp.tools.files import FileTools
 from ai_coder.mcp.tools.scope import ToolScope
 from ai_coder.orchestration.tdd import MAX_FILE_CONTEXT_CHARS, TDDRun, WorkflowBlock
 from ai_coder.storage.repository import FileStorage
 from ai_coder.workspaces.checks import IMPORT_SCOPE_CHECK
-from ai_coder.workspaces.environment import BROWSER_TEST_PACKAGES, PackageRequested
+from ai_coder.workspaces.environment import BROWSER_TEST_PACKAGES
 
 
 @pytest.fixture
@@ -93,14 +93,6 @@ def test_invalid_file_content_does_not_write_the_target(coder_run):
     with pytest.raises(ValidationError, match="pattern"):
         coder_run.write_output(files, "add.cjs", FileContent(content=" "), [])
     assert not (files.scope.project_dir / "add.cjs").exists()
-
-
-def test_package_tool_only_requests_missing_packages():
-    request = package_request_tool({"jsdom": "27.0.0"}, {"fflate": "0.8.3"})
-    assert asyncio.run(request.ainvoke({"name": "jsdom"})) == "jsdom@27.0.0 is already available for Node tests."
-    assert asyncio.run(request.ainvoke({"name": "fflate"})) == "fflate@0.8.3 is already approved."
-    with pytest.raises(PackageRequested, match="marked"):
-        asyncio.run(request.ainvoke({"name": "marked"}))
 
 
 @pytest.mark.parametrize(
@@ -271,8 +263,8 @@ def test_coder_receives_tests_through_gateway_and_keeps_repair_records(settings,
             if diagnosing:
                 assert {"decision", "reason"} == properties.keys()
             else:
-                assert {"reply"} == properties.keys()
-                assert "readFile" in config.system_instruction
+                assert {"content"} == properties.keys()
+                assert "readFile" not in config.system_instruction
             assert "outputFormat" not in task
             if diagnosing:
                 assert task["test"]["path"] == task["execution"]["testFile"]
@@ -289,6 +281,7 @@ def test_coder_receives_tests_through_gateway_and_keeps_repair_records(settings,
                 assert not {"taskFeature", "environment", "existingTestFiles"} & payload.keys()
                 assert payload["target"]["path"] == "add.cjs"
                 assert kwargs["config"].tools is None
+                assert kwargs["config"].response_json_schema["properties"].keys() == {"content"}
                 assert "writeFile" not in kwargs["config"].system_instruction
                 inputs.append(payload)
         return provider(**kwargs)

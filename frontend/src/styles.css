@@ -207,6 +207,14 @@ p {
   height: 16px;
 }
 
+.workspace-remove {
+  flex: none;
+  color: var(--muted);
+}
+.workspace-remove:hover,
+.workspace-remove:focus-visible {
+  color: var(--error);
+}
 
 .file-tree {
   list-style: none;
@@ -1163,6 +1171,17 @@ dialog:modal {
 .form-dialog .primary-button {
   width: 100%;
   margin-top: 10px;
+}
+.workspace-remove-actions {
+  display: flex;
+  gap: 10px;
+}
+.form-dialog .workspace-remove-actions .destructive-button {
+  background: var(--signal-error);
+  color: var(--on-accent);
+}
+.form-dialog .workspace-remove-actions .destructive-button:hover:not(:disabled) {
+  background: var(--error);
 }
 .notice {
   position: fixed;

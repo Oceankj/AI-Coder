@@ -10,6 +10,7 @@ import pytest
 
 from ai_coder.api.routes import display_root_path
 from ai_coder.config import REPO_ROOT
+from ai_coder.models import RunContext
 from conftest import assert_error
 
 TIMESTAMP = re.compile(r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z$")
@@ -111,6 +112,40 @@ def test_get_returns_detail(client):
 
 def test_get_unknown_workspace_is_404(client):
     assert_error(client.get("/api/workspaces/missing"), 404, "NOT_FOUND")
+
+
+def test_remove_workspace_erases_its_project_and_runs(client, settings):
+    workspace = create(client, "Remove me")
+    other = create(client, "Keep me")
+    storage = client.app.state.storage
+    run = storage.create_run(workspace["id"], "Finished", [])
+    context = RunContext(workspace["id"], run.id)
+    (storage.project_dir(context) / "index.html").write_text("<h1>Example</h1>")
+    storage.package_run(context)
+    storage.update_run(context, status="completed")
+    route = f"/api/workspaces/{workspace['id']}"
+
+    preflight = client.options(route, headers={
+        "Origin": settings.cors_origins[0], "Access-Control-Request-Method": "DELETE",
+    })
+    assert preflight.status_code == 200
+    assert client.delete(route).status_code == 204
+    assert list(settings.workspaces_root.iterdir()) == [storage.workspace_dir(other["id"])]
+    assert client.get("/api/workspaces").json() == [other]
+    assert_error(client.get(f"{route}/runs/{run.id}/download"), 404, "NOT_FOUND")
+    assert_error(client.delete(route), 404, "NOT_FOUND")
+
+
+@pytest.mark.parametrize("status", ["queued", "running"])
+def test_remove_workspace_refuses_active_generation(client, status):
+    workspace = create(client)
+    storage = client.app.state.storage
+    run = storage.create_run(workspace["id"], "Active", [])
+    storage.update_run(RunContext(workspace["id"], run.id), status=status)
+    route = f"/api/workspaces/{workspace['id']}"
+
+    assert_error(client.delete(route), 409, "WORKSPACE_BUSY")
+    assert client.get(route).status_code == 200
 
 
 @pytest.mark.parametrize("bad_id", ["bad.id", "..", "%2E%2E", "a%2Fb"])

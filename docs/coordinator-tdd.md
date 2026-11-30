@@ -37,9 +37,8 @@ can send the first implementation task to Coder. Real browser
 checks still cover rendering and actual downloads. The backend packages
 the project once all features pass verification.
 
-Tester or Coder can call `requestPackage` for an essential extra npm dependency.
-The runner can also detect missing bare npm imports. Either path blocks the
-current step with a package name. The user replies `approve <package>@<version>`
+The runner detects missing bare npm imports and blocks the current step with
+the package name. The user replies `approve <package>@<version>`
 or `decline <package>` in the same workspace chat. The backend verifies the
 literal user reply. Approval installs the dependency locally with lifecycle
 scripts disabled and resumes the blocked step. Declining returns to Planner to
