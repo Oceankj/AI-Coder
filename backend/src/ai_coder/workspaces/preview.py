@@ -12,7 +12,6 @@ from pathlib import Path
 from threading import Lock, Thread
 from urllib.parse import unquote, urlsplit
 
-from ai_coder.workspaces.permissions import is_test_file
 from ai_coder.workspaces.service import InvalidPathError, resolve_project_path
 
 
@@ -61,8 +60,9 @@ class ProjectPreviewHandler(BaseHTTPRequestHandler):
         try:
             name = unquote(urlsplit(self.path).path.removeprefix("/"), errors="strict") or "index.html"
             parts = name.split("/")
-            if (any(part.startswith(".") or part == "node_modules" for part in parts)
-                    or name in {"package.json", "package-lock.json"} or is_test_file(name)):
+            if (any(part.startswith(".") or part.lower() in {"node_modules", "tests", "test"} for part in parts)
+                    or name in {"package.json", "package-lock.json"}
+                    or name.lower().endswith((".test.js", ".test.mjs", ".test.cjs"))):
                 raise InvalidPathError("Private project file.")
             suffix = Path(name).suffix.lower()
             media_type = PUBLIC_TYPES.get(suffix)

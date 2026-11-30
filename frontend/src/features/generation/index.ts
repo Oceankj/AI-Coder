@@ -351,7 +351,7 @@ export function createChatPanel(initial?: CanvasWorkspace) {
     const codex = selectedProvider === "codex";
     const connected = codex
       ? [providerName(), connection?.model, connection?.effort === "low" ? "Low reasoning" : ""].filter(Boolean).join(" · ")
-      : `${providerName()} · ${workspace.id ? "Coordinator" : "General chat"}`;
+      : `${providerName()} · ${connection?.supportedProviders ? "Generation" : workspace.id ? "Coordinator" : "General chat"}`;
     chatStatusText.textContent = !connection
       ? (connectionError ? "Connection unavailable" : "Checking connection…")
       : connection.configured ? connected
@@ -513,6 +513,14 @@ export function createChatPanel(initial?: CanvasWorkspace) {
     try {
       let config = await api.chatConfig(selectedProvider);
       if (version !== connectionVersion) return;
+      const supported = config.supportedProviders;
+      for (const option of providerSelect.options) {
+        option.disabled = supported !== undefined && !supported.includes(option.value as ChatProvider);
+      }
+      if (supported && !supported.includes(selectedProvider) && supported.includes(config.provider)) {
+        selectedProvider = config.provider;
+        providerSelect.value = selectedProvider;
+      }
       if ((config.provider ?? "gemini") !== selectedProvider) throw new Error("This backend does not support the selected provider.");
       if (selectedProvider === "groq") {
         const savedModel = await readGroqModel();

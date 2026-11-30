@@ -3,14 +3,15 @@
 
 [Back to README](../README.md) · [Architecture](./architecture.md)
 
-This is the interface inventory for AI Coder. The frontend implements the HTTP
-client and development-only MSW handlers for the routes below, and the backend
-(`backend/src/ai_coder/api/`) implements all of them; see
-[Backend implementation notes](#backend-implementation-notes). The MCP server,
-tools, and client are implemented in `backend/src/ai_coder/mcp/`; see
-[Agent MCP tools](#agent-mcp-tools). The wire contract below is the frontend
-integration contract. The HTTP API belongs
-to the generation system, not the generated application.
+Agent Canvas uses the workspace, progress, artifact, and chat wire formats below.
+The current Playlist backend runs Planner → Tester → Coder → `check()` through
+`POST /api/chat`, using the last user message in the selected workspace as the
+prompt. It acknowledges the run immediately and allows one active run per
+workspace. Its config response advertises `supportedProviders: ["groq"]`, and
+run details can include a `progress` message. Output files are stored per run.
+The MCP sections and Coordinator-specific chat behavior describe the earlier
+workflow. See [Connect Agent Canvas](../backend/README.md#connect-agent-canvas)
+for current setup.
 
 ## Boundary overview
 

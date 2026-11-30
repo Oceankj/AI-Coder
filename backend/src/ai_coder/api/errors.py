@@ -86,8 +86,7 @@ def install_error_handlers(app: FastAPI) -> None:
 
     @app.exception_handler(Exception)
     async def handle_unexpected(_: Request, exc: Exception) -> JSONResponse:
-        # Log the real cause for developers; never send it to the browser.
-        logger.exception("Unhandled error", exc_info=exc)
+        logger.error("Unhandled API error of type %s", type(exc).__name__)
         return error_response(500, "INTERNAL_ERROR", "Internal server error.")
 
 

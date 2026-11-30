@@ -4,6 +4,7 @@
 import asyncio
 import json
 import logging
+from collections.abc import Callable
 from datetime import datetime, timezone
 from pathlib import Path
 from threading import Lock
@@ -12,9 +13,10 @@ logger = logging.getLogger(__name__)
 
 
 class JsonlRecords:
-    def __init__(self, path: Path):
+    def __init__(self, path: Path, *, on_write: Callable[[dict], None] | None = None):
         self.path = path
         self._lock = Lock()
+        self._on_write = on_write
 
     def _append(self, fields: dict) -> None:
         record = {"timestamp": datetime.now(timezone.utc).isoformat(), **fields}
@@ -28,6 +30,8 @@ class JsonlRecords:
             await asyncio.to_thread(self._append, fields)
         except OSError:
             logger.error("Could not write request metadata; check the configured record path permissions.")
+        if self._on_write is not None:
+            self._on_write(fields)
 
     async def read_recent(self, limit: int = 1000) -> list[dict]:
         return await asyncio.to_thread(self._read_recent, limit)

@@ -22,6 +22,7 @@ export interface RunSummary {
 }
 export interface RunDetail extends RunSummary {
   coordinatorReport?: string;
+  progress?: string | null;
   activeRole: "planner" | "architect" | "coder" | "tester" | null;
   error: string | null;
   checks: {
@@ -74,6 +75,7 @@ export type ChatProvider = "gemini" | "groq" | "codex";
 export type GroqModel = "openai/gpt-oss-120b" | "openai/gpt-oss-20b";
 export interface ChatConfig {
   provider: ChatProvider;
+  supportedProviders?: ChatProvider[];
   configured: boolean;
   model: string;
   cliAvailable?: boolean;

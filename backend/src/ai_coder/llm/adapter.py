@@ -23,6 +23,7 @@ class ModelAdapter(Protocol):
 
     async def complete(
         self, messages: list[dict], *, system_instruction: str, tools: list[dict] | None = None,
+        response_schema: dict | None = None, json_object: bool = False, tool_retry_feedback: bool = False,
     ) -> dict:
-        """Check local prerequisites and return a normalized model decision."""
+        """Return a normalized model decision with provider timeouts enforced by the adapter."""
         ...

@@ -1,6 +1,10 @@
 <!-- Author: Ching Kao; Student ID: 85768427 -->
 # Agent Canvas
 
+This branch contains the frontend. The development server uses the existing
+mock API by default. The real API and provider workflows described below require
+a separate backend.
+
 A runnable Vite + TypeScript frontend with no UI framework dependency.
 The project UI is English, including accessible labels and error messages.
 The canvas fills the viewport without a global brand/status header.
@@ -212,9 +216,8 @@ VITE_ENABLE_MSW=false
 VITE_API_BASE_URL=http://localhost:8000/api
 ```
 
-Restart Vite after changing environment variables. To start the backend, see
-[Running the backend](../docs/backend-spec.md#running-the-backend). The backend
-allows CORS from `http://127.0.0.1:5173` and `http://localhost:5173`. Otherwise
+Restart Vite after changing environment variables. The original backend
+allowed CORS from `http://127.0.0.1:5173` and `http://localhost:5173`. Otherwise
 the backend must allow CORS from the frontend origin, or use a same-origin `/api` reverse proxy. There is no
 fallback to sample data on backend failures. Production builds always use HTTP:
 MSW and fixtures are excluded from the production JavaScript graph, even if

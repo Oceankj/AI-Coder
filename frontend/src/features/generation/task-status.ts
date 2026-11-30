@@ -27,7 +27,7 @@ export function describeTask(run: RunDetail, message?: string): TaskStatus {
     : "Agent";
   switch (run.status) {
     case "running":
-      return { state: "running", text: `${role} is working…` };
+      return { state: "running", text: run.progress || `${role} is working…` };
     case "queued":
       return { state: "queued", text: "Queued · Waiting to start" };
     case "blocked":
