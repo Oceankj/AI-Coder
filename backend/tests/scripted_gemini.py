@@ -28,8 +28,7 @@ def planner_wire(plan):
         browser = feature.pop("browserChecks", None) or {}
         feature["checks"] = {
             "testFiles": feature.pop("testFiles"),
-            "stylesheets": browser.get("stylesheets", []),
-            "computedStyles": browser.get("computedStyles", []),
+            "stylesheets": feature.pop("cssFiles", browser.get("stylesheets", [])),
         }
         features.append(feature)
     return {**plan, "features": features}

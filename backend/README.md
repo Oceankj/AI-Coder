@@ -118,14 +118,15 @@ When Planner identifies a browser app without an existing root `index.html`,
 the workflow creates the missing `index.html`, `styles.css`, and `app.js`
 before test authoring. The default page loads `app.js` as an ES module.
 
-Browser features can declare `browserChecks` for stylesheet loading and
-computed CSS. The backend runs these checks in headless Chrome and records
-them in `checks.json`. Install the backend dependencies again after upgrading.
-If Chrome is unavailable, run `.venv/bin/python -m playwright install chromium`
-from `backend/` to install the supported Chromium fallback.
+Planner lists CSS targets in `checks.stylesheets`. The backend installs pinned
+Stylelint as a fixed development dependency and checks CSS syntax in Red, Green,
+and regression. CSS-only features still receive a Coder turn because syntax
+alone does not verify the requested design. Computed-style assertions are no
+longer generated. Check results are recorded in `checks.json`.
 
 The workflow provisions a pinned `jsdom` development dependency for browser
-projects that also plan Node tests.
+projects that also plan Node tests. Stylelint and jsdom installation is
+workspace-local and uses lifecycle scripts disabled.
 Browser code uses native APIs. If Tester or Coder requests a necessary
 extra package, or Node reports a missing extra npm import, the run pauses. Reply
 in workspace chat with `approve <package>@<version>` (for example,

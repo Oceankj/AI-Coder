@@ -25,8 +25,8 @@ from ai_coder.workspaces.browser import (
     BROWSER_STARTER_FILES, TEST_HARNESS_CONTRACT_MARKER, TEST_LOADER_PATH,
     seed_browser_project, seed_test_loader,
 )
-from ai_coder.workspaces.browser_checks import BROWSER_CHECK_COMMAND, BrowserChecks, run_browser_checks
 from ai_coder.workspaces.checks import IMPORT_SCOPE_CHECK, SYNTAX_FAILURE, run_checks
+from ai_coder.workspaces.style_checks import STYLELINT_COMMAND, STYLELINT_VERSION, run_stylelint
 from ai_coder.workspaces.environment import (
     BROWSER_TEST_PACKAGES, PackageInstallError, PackageRequested, missing_npm_package, install_approved_packages,
 )
@@ -39,14 +39,13 @@ Phase = Literal["Red", "Green"]
 
 def planner_feature_input(feature: dict) -> dict:
     """Present a stored feature in the Planner's output shape when revising it."""
-    browser_checks = feature.get("browserChecks") or {}
+    browser_checks = feature.get("browserChecks") or {}  # Pre-Stylelint continuations.
     return {
         "title": feature["title"],
         "criteria": feature["criteria"],
         "checks": {
             "testFiles": feature.get("testFiles", []),
-            "stylesheets": browser_checks.get("stylesheets", []),
-            "computedStyles": browser_checks.get("computedStyles", []),
+            "stylesheets": feature.get("cssFiles", browser_checks.get("stylesheets", [])),
         },
         "implementationFiles": feature.get("implementationFiles", []),
         "relatedFiles": feature.get("relatedFiles", []),
@@ -88,7 +87,7 @@ class State(TypedDict, total=False):
 
 def needs_file_plan(features):
     return any(
-        not feature.get("implementationFiles") or not (feature.get("testFiles") or feature.get("browserChecks"))
+        not feature.get("implementationFiles") or not (feature.get("testFiles") or feature.get("cssFiles") or feature.get("browserChecks"))
         for feature in features
     )
 
@@ -175,31 +174,39 @@ class TDDRun:
             task["browserStarter"] = {"files": list(BROWSER_STARTER_FILES), "mount": "#app", "module": "app.js"}
         return task
 
-    def browser_test_packages(self, state):
-        if not any(feature.get("testFiles") for feature in state.get("features", [])):
-            return {}
+    def fixed_test_packages(self, state):
+        packages = {}
+        project_files = self.storage.list_project_files(self.ctx)
+        if (any(feature.get("cssFiles") or any(path.endswith(".css") for path in feature.get("implementationFiles", []))
+                for feature in state.get("features", []))
+                or any(file.path.endswith(".css") for file in project_files)):
+            packages["stylelint"] = STYLELINT_VERSION
+        if not (any(feature.get("testFiles") for feature in state.get("features", []))
+                or any(is_test_file(file.path) for file in project_files)):
+            return packages
         planned_html = any(
             path.lower().endswith(".html")
             for feature in state.get("features", []) for path in feature.get("implementationFiles", [])
         )
         project = self.storage.project_dir(self.ctx)
         if state.get("browser_starter") or planned_html or (project / "index.html").is_file():
-            return BROWSER_TEST_PACKAGES
-        return {}
+            packages.update(BROWSER_TEST_PACKAGES)
+        return packages
 
-    async def prepare_browser_tests(self, state):
-        if not self.test_packages and (packages := self.browser_test_packages(state)):
+    async def prepare_test_environment(self, state):
+        if not self.test_packages and (packages := self.fixed_test_packages(state)):
             approved = self.storage.approved_packages(self.ctx)
             await install_approved_packages(
                 self.storage.project_dir(self.ctx), approved,
                 test_packages=packages, timeout_seconds=self.settings.setup_timeout_seconds,
             )
             self.test_packages = {name: approved.get(name, version) for name, version in packages.items()}
-            try:
-                seed_test_loader(self.storage.project_dir(self.ctx))
-            except (OSError, ValueError) as error:
-                reason = str(error) if isinstance(error, ValueError) else "Could not create the DOM test loader."
-                raise WorkflowBlock(reason) from error
+            if "jsdom" in packages:
+                try:
+                    seed_test_loader(self.storage.project_dir(self.ctx))
+                except (OSError, ValueError) as error:
+                    reason = str(error) if isinstance(error, ValueError) else "Could not create the DOM test loader."
+                    raise WorkflowBlock(reason) from error
 
     async def write_tests(self, state):
         if state.get("browser_starter"):
@@ -210,7 +217,7 @@ class TDDRun:
                 raise WorkflowBlock(reason) from error
             if created:
                 self.storage.append_event(self.ctx, "starter_created", "Created " + ", ".join(created) + ".")
-        await self.prepare_browser_tests(state)
+        await self.prepare_test_environment(state)
         feature = state["features"][state["index"]]
         paths = feature["testFiles"]
         execution = state.get("execution") or {}
@@ -219,7 +226,7 @@ class TDDRun:
         await self.generate_files(state, "tests", AgentRole.TESTER, paths, Tester(self.runtime).write_cases)
 
     async def check(self, state, phase: Phase):
-        await self.prepare_browser_tests(state)
+        await self.prepare_test_environment(state)
         self.storage.update_run(self.ctx, active_role=None)
         feature = state["features"][state["index"]]
         unavailable_imports = self.upcoming_implementation_files(state)
@@ -234,17 +241,20 @@ class TDDRun:
                 break
             passed_files.append(path)
         else:
-            if browser := feature.get("browserChecks"):
-                browser_result = await run_browser_checks(self.storage, self.ctx, [BrowserChecks.model_validate(browser)])
+            css_paths = feature.get("cssFiles") or [
+                path for path in feature["implementationFiles"] if path.endswith(".css")
+            ]
+            if css_paths:
+                css_result = await run_stylelint(self.storage, self.ctx, css_paths)
                 self.storage.record_checks(
-                    self.ctx, browser_result, feature_number=state["index"] + 1, phase=phase, scope="headless Chrome",
+                    self.ctx, css_result, feature_number=state["index"] + 1, phase=phase, scope="CSS",
                 )
-                if phase == "Green" or browser_result.outcome == "failed" or not passed_files:
-                    check = browser_result
+                if phase == "Green" or css_result.outcome == "failed" or not passed_files:
+                    check = css_result
         result = check.to_json()
         result["passedTestFiles"] = passed_files
         result["log"] = check.log if len(check.log) <= 4000 else check.log[:500] + "\n…\n" + check.log[-3500:]
-        if (check.outcome == "failed" and check.command != BROWSER_CHECK_COMMAND
+        if (check.outcome == "failed" and check.command != STYLELINT_COMMAND
                 and not SYNTAX_FAILURE.match(result["log"])):
             package = missing_npm_package(result["log"])
             if package:
@@ -262,7 +272,16 @@ class TDDRun:
                     path for feature in state["features"][:state["index"]]
                     for path in feature.get("testFiles", [])
                 }
-                if failed_path and failed_path.group(1) in earlier_tests:
+                passed_baseline = any(
+                    previous.id < suite.id and previous.test_file is None
+                    and previous.outcome == "passed" and previous.command.startswith("node --permission")
+                    for previous in self.storage.list_check_executions(self.ctx)
+                )
+                failed_existing_test = (
+                    failed_path and failed_path.group(1) in state.get("existing_files", [])
+                    and passed_baseline
+                )
+                if failed_path and (failed_path.group(1) in earlier_tests or failed_existing_test):
                     self.storage.record_checks(
                         self.ctx, suite, feature_number=state["index"] + 1, phase="Regression",
                     )
@@ -271,16 +290,13 @@ class TDDRun:
                         "log": suite.log if len(suite.log) <= 4000 else suite.log[:500] + "\n…\n" + suite.log[-3500:],
                     }}
             self.record_regression(state, suite)
-        plans = [
-            BrowserChecks.model_validate(feature["browserChecks"])
-            for feature in checked_features if feature.get("browserChecks")
-        ]
-        if plans:
-            suite = await run_browser_checks(self.storage, self.ctx, plans)
+        css_paths = [file.path for file in self.storage.list_project_files(self.ctx) if file.path.endswith(".css")]
+        if css_paths:
+            suite = await run_stylelint(self.storage, self.ctx, css_paths)
             self.record_regression(state, suite)
 
     def record_regression(self, state, suite):
-        scope = "headless Chrome" if suite.command == BROWSER_CHECK_COMMAND else None
+        scope = "CSS" if suite.command == STYLELINT_COMMAND else None
         self.storage.record_checks(self.ctx, suite, feature_number=state["index"] + 1, phase="Regression", scope=scope)
         if suite.outcome == "failed":
             failure = next((line.strip() for line in suite.log.splitlines()
@@ -356,24 +372,15 @@ class TDDRun:
         check = state["execution"]
         syntax = SYNTAX_FAILURE.match(check.get("log", ""))
         missing = None
-        browser_check = check.get("command") == BROWSER_CHECK_COMMAND
-        if not browser_check and not syntax and check["outcome"] == "failed" and not check["timedOut"]:
+        css_check = check.get("command") == STYLELINT_COMMAND
+        if not css_check and not syntax and check["outcome"] == "failed" and not check["timedOut"]:
             missing = self.missing_implementation(state)
         diagnosis_role = None
         viability_repair = TEST_HARNESS_CONTRACT_MARKER in check.get("log", "")
-        if browser_check:
+        if css_check:
             reason = check["log"]
-            paths = state["features"][state["index"]]["implementationFiles"]
-            missing_selectors = check.get("missingSelectors")
             if check["exitCode"] is None:
                 decision = Decision.BLOCKED
-            elif missing_selectors and all(path.lower().endswith(".css") for path in paths):
-                decision = Decision.BLOCKED
-                selectors = ", ".join(map(repr, missing_selectors))
-                reason = (
-                    f"Planner browser checks reference missing elements {selectors}, "
-                    "but this feature only changes CSS. Choose existing selectors or plan the files that create them."
-                )
             elif self.passed(state):
                 decision = Decision.ALREADY_PASSING
             else:
@@ -496,7 +503,7 @@ class TDDRun:
         )
 
     async def implement(self, state):
-        await self.prepare_browser_tests(state)
+        await self.prepare_test_environment(state)
         feature = state["features"][state["index"]]
         paths = feature["implementationFiles"]
         if state.get("phase") == "Green":
@@ -666,6 +673,12 @@ class TDDRun:
         checked = {**state, **result}
         if step == "regression_diagnose":
             route = "regression_diagnose"
+        elif (phase == "Red" and not state["features"][state["index"]]["testFiles"]
+              and state["features"][state["index"]].get("cssFiles")
+              and checked["execution"]["exitCode"] is not None):
+            # CSS lint establishes validity, not whether requested styling has
+            # been implemented. A CSS-only feature always needs one Coder turn.
+            route = "code"
         elif phase == "Green" and self.passed(checked):
             route = "advance"
         else:
@@ -719,7 +732,11 @@ class TDDRun:
         state = {"index": 0, "resume_node": "plan", **saved}
         if state.get("features"):
             state["features"] = [
-                {key: value for key, value in feature.items() if key != "implementTogether"}
+                {
+                    **{key: value for key, value in feature.items() if key not in {"implementTogether", "browserChecks"}},
+                    **({"cssFiles": feature["browserChecks"].get("stylesheets", [])}
+                       if "browserChecks" in feature and "cssFiles" not in feature else {}),
+                }
                 for feature in state["features"]
             ]
         step = state["resume_node"]
@@ -729,7 +746,7 @@ class TDDRun:
         evidence = state.get("execution") or {}
         if needs_file_plan(pending):
             step = "plan"
-        elif pending and not evidence.get("testFile") and evidence.get("command") != BROWSER_CHECK_COMMAND:
+        elif pending and not evidence.get("testFile") and evidence.get("command") != STYLELINT_COMMAND:
             # Older suite-only evidence cannot justify a scoped repair or advance.
             if step in {"red_review", "diagnose", "advance"} or (evidence and step in {"tests", "code"}):
                 green = step in {"diagnose", "advance"} or state.get("phase") == "Green"
@@ -751,7 +768,7 @@ class TDDRun:
                 packages = {**self.storage.approved_packages(self.ctx), package: version}
                 await install_approved_packages(
                     self.storage.project_dir(self.ctx), packages,
-                    test_packages=self.browser_test_packages(initial),
+                    test_packages=self.fixed_test_packages(initial),
                     timeout_seconds=self.settings.setup_timeout_seconds,
                 )
                 self.storage.save_approved_packages(self.ctx, packages)

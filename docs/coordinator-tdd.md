@@ -32,7 +32,7 @@ imports `init` from `app.js` as an ES module and calls it with the `#app` mount 
 with an entry page uses its existing files.
 For a new browser project using that starter entry, plan validation adds root
 `app.js` to each feature's implementation targets until a feature replaces
-`index.html`, so each earlier feature can connect its code before its own browser checks. Unknown `relatedFiles` are omitted
+`index.html`, so each earlier feature can connect its code before its own checks. Unknown `relatedFiles` are omitted
 because they are optional reading context; implementation and test target
 paths remain validated. For browser projects the backend provisions `jsdom`
 as a development dependency before verification or test authorship.
@@ -84,7 +84,8 @@ flowchart TD
     after --> greenRoute{"LangGraph checks the runner result"}
     greenRoute -->|"Each planned file passes"| regression
     regression -->|"Passed"| done["LangGraph completes the feature"]
-    regression -->|"Failed"| pause
+    regression -->|"Previously passing test regressed"| diagnose
+    regression -->|"Unattributed failure or no passing baseline"| pause
     greenRoute -->|"Failure or execution error"| diagnose["Tester agent diagnoses this execution"]
     diagnose --> fixRoute{"LangGraph applies the diagnosis and repair limit"}
     fixRoute -->|"Implementation defect and budget available"| code
@@ -94,7 +95,7 @@ flowchart TD
 
 Both phases of the verify node check the same planned files in order, stopping at the first failure. Each file must register at least one passing test. A test repair targets the failed file, then verification starts from the first planned file again. Each hands the next agent a recorded execution from the same run and feature. A failing assertion about required behavior can establish Red. A missing host Node executable blocks verification. If a Red test hook fails and the Tester calls it blocked, the workflow gives the Tester one bounded chance to repair its setup before pausing. During implementation repairs the Coder changes application code and reruns the same tests. The Tester revises tests only when the diagnosis identifies a defect in the tests or the spec changes.
 
-If the project suite fails in a test owned by an earlier completed feature, the workflow gives Tester the failing test and runner result for Green diagnosis. An implementation defect routes to the current feature's Coder with both current tests and that failing earlier test; it consumes a normal repair round. After the write, the workflow reruns current tests and the full suite. A test or harness defect in an earlier feature, an unlocated suite failure, a timeout, and a failed Chrome regression still pause for review. The regression diagnosis checkpoint preserves this evidence across provider interruptions.
+If the project suite fails in a test owned by an earlier completed feature, or in an existing workspace test that passed an earlier full-suite check, the workflow gives Tester the failing test and runner result for Green diagnosis. An implementation defect routes to the current feature's Coder with both current tests and the failing regression test; it consumes a normal repair round. After the write, the workflow reruns current tests and the full suite. A test or harness defect, an unlocated suite failure, a timeout, or a failure without a passing baseline still pauses for review. The regression diagnosis checkpoint preserves this evidence across provider interruptions.
 
 An absent project JavaScript module identified by the runner is routed deterministically to Coder when it matches the specified module paths (or no paths were specified). Red treats this as expected failure; Green treats it as an implementation defect. Imports outside the project, npm packages, test files, and paths conflicting with an explicitly specified module remain outside this shortcut. Other failures still use Tester diagnosis. Completion relies on Planner's criteria and Tester's executable coverage.
 
@@ -110,24 +111,21 @@ Use Node.js 22.13+ for the runner. Install the backend dependencies, start both 
 
 Before executing a scoped test, the runner parses its static ES module imports when later features have pending implementation targets. A direct local import of a file assigned only to a later feature produces a static import check result. The workflow uses it to route the affected test file back to Tester within the existing repair limit. Dynamic imports and CommonJS `require` calls still use normal test execution and diagnosis.
 
-Planner can add `browserChecks` to a feature for a local stylesheet or an objective computed style on `index.html`. For example:
+Planner lists CSS files in `checks.stylesheets` for the workflow's fixed Stylelint check. For example:
 
 ```json
 {
-  "stylesheets": ["styles.css"],
-  "computedStyles": [
-    {"selector": "#pattern-output", "property": "white-space", "allowedValues": ["pre", "pre-wrap", "break-spaces"]}
-  ]
+  "stylesheets": ["styles.css"]
 }
 ```
 
-An empty `testFiles` list is valid when the feature has browser checks. The runner uses a fresh, offline headless Chrome context and serves public workspace assets through the same file policy as preview. It compares loaded stylesheet URLs and computed styles, then records the observations. Browser style and stylesheet mismatches go to Coder within the existing repair budget. Chrome records selectors that match no elements on the initial page under `missingSelectors`. If the feature can only write CSS, a missing selector pauses it for Planner revision before Coder and preserves the repair budget. Browser setup and invalid selector errors block the run without a model diagnosis. Node tests and headless checks run in the same Red and Green steps. Regression rechecks the Node suite and browser checks for the current and completed features.
+An empty `testFiles` list is valid for a CSS-only feature. The backend installs a pinned Stylelint version as a fixed test dependency, then validates CSS syntax without project-specific lint rules. A CSS-only feature always gets a Coder turn after Red: lint alone cannot prove the requested styling exists. Green failures route to Coder within the repair budget. Regression reruns Stylelint on project CSS and the Node suite where present. The workflow no longer accepts Planner-generated computed-style assertions or requires Chrome for CSS checks.
 
 The Node regression suite uses the same per-file command as Red and Green. It
 starts a fresh process for each test file, aggregates the outcomes in one
 record, and shares one timeout budget across the suite.
 
-Each run stores role handoffs in `tasks.json`, Node and Chrome checks in `checks.json`, and routing decisions and Coordinator reports in `events.jsonl`. Scoped Node checks include the project-relative `testFile`. The `command` field identifies headless Chrome checks. Regression failures outside the earlier-feature repair route pause with the check ID and failure details. After workspace changes, retry verifies the feature files and the suite again. A blocked run keeps the current feature and spec in `run.json` across backend restarts. An interrupted active run is marked failed on startup. Completed runs expose their project ZIP through the download API.
+Each run stores role handoffs in `tasks.json`, Node and Stylelint checks in `checks.json`, and routing decisions and Coordinator reports in `events.jsonl`. Scoped Node checks include the project-relative `testFile`. The `command` field identifies Stylelint checks. Regression failures outside the diagnosed repair route pause with the check ID and failure details. After workspace changes, retry verifies the feature files and the suite again. A blocked run keeps the current feature and spec in `run.json` across backend restarts. An interrupted active run is marked failed on startup. Completed runs expose their project ZIP through the download API.
 
 For an existing project, Planner gets a single `files` inventory. Each entry has its project-relative path. Up to eight selected files also carry direct incoming references and line-numbered excerpts, prioritized by the request, entry points, and direct references. Excerpts are capped at 1,400 characters per file. The backend indexes static ES module and HTML asset references without a model call. Selector expressions in source can appear in the excerpts. Planner can use read-only `readFile` for missing context. It records existing test and source targets, relevant dependencies in `relatedFiles`, and public exports or selectors in `publicInterface`. Tester gets that contract and existing test contents. Coder gets the selected source and dependency contents and writes only the designated target. Files present before planning can be shared by earlier features using their existing interfaces. Each agent invocation has a model-call, tool-call, and consecutive-tool-error limit in `agents/runtime.py`; graph repairs have a separate limit. LangGraph publishes tasks and records submissions through the existing storage service. Both verification phases call the same execution service as the MCP `runChecks` tool.
 

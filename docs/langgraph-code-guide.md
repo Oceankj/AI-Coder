@@ -282,9 +282,8 @@ they can use the role-scoped `readFile` tool to read it. Missing npm imports
 detected by the runner go through workspace package approval. If Groq rejects this combined JSON
 schema, its adapter retries once with the final role schema. LangChain returns a validated
 `structured_response` before the runtime applies the output. Each Planner feature
-returns `checks` with three arrays for `testFiles`, `stylesheets` and `computedStyles`.
-The backend requires at least one entry across those arrays and groups them into
-`testFiles` and `browserChecks` for the workflow and saved runs. Tester diagnosis uses
+returns `checks` with `testFiles` and `stylesheets` arrays. The backend requires at least one test or stylesheet,
+then stores them as `testFiles` and `cssFiles`. Tester diagnosis uses
 separate decision lists for Red and Green. The backend checks the exact UTF-8
 byte count, workspace paths, unique targets, and runner evidence locally.
 An invalid handoff pauses the run. Creating a role object makes no model request and
@@ -337,12 +336,23 @@ the existing HTTP response. Validation, disconnect handling and HTTP error mappi
 remain in the API layer.
 
 `agents/coordinator.py` contains the chat role only. `Coordinator.respond` accepts
-plain conversation messages, owns its prompt and start/get/resume tools, and
+plain conversation messages, owns its prompt and start/get/resume/listFiles/readFile tools, and
 calls the same `runtime.execute` as the other roles. It receives `RunService` and
 workspace/selected-run scope explicitly; it does not know FastAPI, ChatInput or
 the application object. Cancellation stops a run started/resumed by that request.
 Injected tools retain their `return_direct` behavior and use the runtime's model
 and tool budgets.
+
+Workspace chat lists the current project's regular files and may read listed
+UTF-8 files up to 30,000 bytes each. It uses the shared project-relative path
+validation; symlinks and storage-managed metadata files do not appear in the list.
+General chat has no workspace file tools. These reads do not write project files
+or attach the whole project to every model call.
+
+CSS validation uses a fixed Stylelint version and does not compare computed
+styles. This avoids model-authored assertions about browser serialization.
+On resume, stored `browserChecks.stylesheets` from older runs become `cssFiles`;
+stored computed-style assertions are dropped.
 
 Chat runtime needs no run: `context` and `storage` default to `None`. A selected
 run ID scopes chat tools, not the execution's accounting. Gateway records remain

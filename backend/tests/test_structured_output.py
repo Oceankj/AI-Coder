@@ -20,14 +20,14 @@ from ai_coder.llm.structured_output import InvalidToolReply, NativeStructuredReq
     ({"testFiles": ["app.test.js"], "stylesheet": "styles.css"}, False),
     ({"stylesheets": ["styles.css"]}, True),
     ({"testFiles": ["app.test.js"], "stylesheets": ["styles.css"]}, True),
-    ({"computedStyles": [{"selector": "#output", "property": "color", "allowedValues": ["green"]}]}, True),
+    ({"computedStyles": [{"selector": "#output", "property": "color", "allowedValues": ["green"]}]}, False),
     ({"stylesheets": ["app.js"]}, False),
     ({"testFiles": ["app.test.cjs"]}, False),
 ])
 def test_plan_provider_schema_matches_check_requirements(checks, valid):
     request = NativeStructuredRequest(Plan.model_json_schema(), None)
     if isinstance(checks, dict):
-        checks = {"testFiles": [], "stylesheets": [], "computedStyles": [], **checks}
+            checks = {"testFiles": [], "stylesheets": [], **checks}
     plan = {"spec": "Show the output.", "browserApp": True, "features": [{
         "title": "Output", "criteria": ["Output is visible."], "checks": checks,
         "implementationFiles": ["app.js"], "relatedFiles": None,
@@ -42,13 +42,13 @@ def test_plan_provider_schema_matches_check_requirements(checks, valid):
 
 
 @pytest.mark.parametrize(("tests", "reason"), [
-    ([], "at least one test or browser check"),
+    ([], "at least one test or CSS file check"),
     (["app.test.js", "app.test.js"], "testFiles must be unique"),
 ])
 def test_planner_validates_check_lists_locally(tests, reason):
     plan = Plan.model_validate({"spec": "Add.", "features": [{
         "title": "Add", "criteria": ["Adds two numbers."],
-        "checks": {"testFiles": tests, "stylesheets": [], "computedStyles": []},
+            "checks": {"testFiles": tests, "stylesheets": []},
         "implementationFiles": ["app.js"],
     }]})
     with pytest.raises(AgentExecutionError, match=reason):

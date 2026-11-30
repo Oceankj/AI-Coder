@@ -23,7 +23,7 @@ class Coder:
             "Keep the module format compatible. When browserStarter is present and target.path is app.js, "
             "export init(mount) and render the feature into that mount. The starter index.html calls "
             "init(document.getElementById('app')) when the page loads; call any feature-specific "
-            "initializers from init so browser checks can observe their elements. "
+            "initializers from init so the page exposes its behavior. "
             "init(mount) does not return a public service object. Export other public functions "
             "named by feature.publicInterface from root app.js, importing or re-exporting them "
             "from feature modules as needed, so tests can call them through loaded.app. "

@@ -80,6 +80,10 @@ empty content, invalid roles, and invalid keys return `400 INVALID_INPUT`.
 No system-role input or tool definitions are accepted. The Coordinator supplies the system instruction and server-scoped tools. A run ID must belong to the selected workspace. A successful start or resume returns its run ID and status. API key submissions are never echoed,
 saved to env files, or added to history. A key being configured does not prove
 the selected provider accepts it; that is checked on the first chat request.
+With a workspace selected, the Coordinator can list current project files and
+read listed UTF-8 files up to 30,000 bytes each when answering file questions.
+The file tools are read-only and unavailable in General chat. They inspect the
+current project, which may have changed since a selected run completed.
 For Codex, `cliAvailable` means the executable can be found on the backend host,
 and `configured` means the local login-status command reports a ChatGPT login.
 These checks do not make a model request or prove provider acceptance. Missing

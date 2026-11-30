@@ -22,10 +22,11 @@ from scripted_gemini import structured_gemini, ScriptedGemini, fixture_prompt, p
 
 from ai_coder.main import create_app
 from ai_coder.agents.tester import Assessment, Decision, Tester as RoleTester
+from ai_coder.agents.runtime import AgentExecutionError
 from ai_coder.orchestration.tdd import TDDRun, planner_feature_input
 from ai_coder.agents.planner import Feature, Plan, _validate_plan
 from ai_coder.models import RunContext
-from ai_coder.workspaces.browser_checks import BROWSER_CHECK_COMMAND
+from ai_coder.workspaces.style_checks import STYLELINT_COMMAND
 from ai_coder.workspaces.checks import run_checks
 
 
@@ -36,7 +37,25 @@ def test_stored_feature_uses_planner_schema_when_revising():
         "computedStyles": [{"selector": "#genre", "property": "display", "allowedValues": ["block"]}],
     }
     aligned = planner_feature_input(stored)
-    assert Feature.model_validate(aligned).to_handoff() == stored
+    assert Feature.model_validate(aligned).to_handoff() == {
+        **{key: value for key, value in stored.items() if key != "browserChecks"},
+        "cssFiles": ["styles.css"],
+    }
+
+
+def test_old_browser_check_continuation_resumes_with_stylelint(settings):
+    feature = planned_feature(implementation=["styles.css"])
+    feature.update(testFiles=[], browserChecks={
+        "stylesheets": ["styles.css"],
+        "computedStyles": [{"selector": "#app", "property": "font-family", "allowedValues": ["system-ui"]}],
+    })
+    run = SimpleNamespace(provider="groq", continuation={
+        "index": 0, "resume_node": "plan", "phase": "Green", "spec": "Repair CSS", "features": [feature],
+    })
+    storage = SimpleNamespace(get_run=lambda *_: run)
+    state = TDDRun(storage, object(), settings, RunContext("workspace", "run")).initial_state()
+    assert state["features"][0]["cssFiles"] == ["styles.css"]
+    assert "browserChecks" not in state["features"][0]
 
 
 def test_planner_discards_unknown_context_paths_without_dropping_planned_files():
@@ -44,7 +63,7 @@ def test_planner_discards_unknown_context_paths_without_dropping_planned_files()
         "spec": "Build a selector page", "browserApp": True,
         "features": [{
             "title": "Selector", "criteria": ["Choose a genre"],
-            "checks": {"testFiles": ["test/selector.test.js"], "stylesheets": [], "computedStyles": []},
+            "checks": {"testFiles": ["test/selector.test.js"], "stylesheets": []},
             "implementationFiles": ["app.js"],
             "relatedFiles": ["src/ui/genreMood.css", "styles.css"],
         }],
@@ -55,13 +74,26 @@ def test_planner_discards_unknown_context_paths_without_dropping_planned_files()
     assert plan.features[0].checks.testFiles == ["test/selector.test.js"]
 
 
+def test_planner_rejects_css_check_without_an_available_file():
+    plan = Plan.model_validate({
+        "spec": "Style the page", "browserApp": True,
+        "features": [{
+            "title": "Styles", "criteria": ["Readable text"],
+            "checks": {"testFiles": [], "stylesheets": ["missing.css"]},
+            "implementationFiles": ["app.js"],
+        }],
+    })
+    with pytest.raises(AgentExecutionError, match="must exist or be created"):
+        _validate_plan(plan, limit=4, pending_count=None, existing_files=())
+
+
 @pytest.mark.parametrize("plans_entry_page", [False, True])
 def test_planner_wires_each_new_browser_feature_through_starter_entry(plans_entry_page):
     plan = Plan.model_validate({
         "spec": "Build a selector page", "browserApp": True,
         "features": [
             {"title": title, "criteria": ["Works in the page"],
-             "checks": {"testFiles": [f"test/{name}.test.js"], "stylesheets": [], "computedStyles": []},
+             "checks": {"testFiles": [f"test/{name}.test.js"], "stylesheets": []},
              "implementationFiles": [source]}
             for title, name, source in [
                 ("Selector", "selector", "src/ui/selector.js"),
@@ -143,7 +175,7 @@ def test_loader_contract_failure_routes_to_tester_without_coder_budget(settings,
 
 def test_truncated_implementation_repairs_code_without_reauthoring_tests(settings, monkeypatch):
     provider = ScriptedGemini()
-    provider.spec["features"] = [planned_feature(implementation=["add.cjs", "styles.css"])]
+    provider.spec["features"] = [planned_feature(implementation=["add.cjs", "README.md"])]
     test_steps = 0
     diagnoses = 0
     coder_targets = []
@@ -160,8 +192,8 @@ def test_truncated_implementation_repairs_code_without_reauthoring_tests(setting
         if prompt.startswith("Coder.") and part.text:
             target = json.loads(kwargs["contents"][0].parts[0].text)["target"]["path"]
             coder_targets.append(target)
-            if target == "styles.css":
-                part.text = json.dumps({"content": "body { margin: 0; }"})
+            if target == "README.md":
+                part.text = json.dumps({"content": "Addition example."})
             elif len(coder_targets) == 1:
                 part.text = json.dumps({"content": "exports.add = function ("})
         return response
@@ -178,7 +210,7 @@ def test_truncated_implementation_repairs_code_without_reauthoring_tests(setting
         assert [c.outcome for c in checks] == ["failed", "failed", "passed", "passed"]
         assert [c.test_file for c in checks] == ["add.test.js"] * 3 + [None]
         assert "Syntax error in implementation file: add.cjs" in checks[1].log
-        assert coder_targets == ["add.cjs", "styles.css", "add.cjs"]
+        assert coder_targets == ["add.cjs", "README.md", "add.cjs"]
         assert test_steps == 1
         assert diagnoses == 0
 
@@ -219,18 +251,22 @@ def test_typeless_test_syntax_failure_returns_to_tester_without_diagnosis(settin
         assert phase_calls == ["tester", "tester", "coder"]
 
 
-@pytest.mark.parametrize("selector", ["form", ".missing"])
-def test_browser_only_checks_use_real_chrome_and_route_style_repairs_directly(settings, monkeypatch, selector):
+def test_css_only_feature_uses_stylelint_and_routes_invalid_css_to_coder(settings, monkeypatch):
     provider = ScriptedGemini()
     feature = planned_feature(implementation=["styles.css"])
-    feature.update(testFiles=[], browserChecks={
-        "stylesheets": ["styles.css"],
-        "computedStyles": [
-            {"selector": selector, "property": "display", "allowedValues": ["grid", "flex"]},
-        ],
-    })
+    feature.update(testFiles=[], cssFiles=["styles.css"])
     provider.spec["features"] = [feature]
     author_calls = []
+
+    async def fake_install(*_args, **_kwargs):
+        return "Stylelint available in this routing test."
+
+    async def fake_stylelint(project, _args, _timeout):
+        content = (project / "styles.css").read_text()
+        return (1, False, "styles.css:1:1 Unknown word") if content.startswith("export ") else (0, False, "CSS passed Stylelint.")
+
+    monkeypatch.setattr("ai_coder.orchestration.tdd.install_approved_packages", fake_install)
+    monkeypatch.setattr("ai_coder.workspaces.style_checks._run_command", fake_stylelint)
 
     def generate(**kwargs):
         response = provider(**kwargs)
@@ -245,10 +281,10 @@ def test_browser_only_checks_use_real_chrome_and_route_style_repairs_directly(se
             task = json.loads(kwargs["contents"][0].parts[0].text)
             assert task["target"]["path"] == "styles.css"
             assert task["tests"] == []
-            assert task["feature"]["browserChecks"] == feature["browserChecks"]
+            assert task["feature"]["cssFiles"] == ["styles.css"]
             author_calls.append("coder")
-            layout = "block" if author_calls == ["coder"] else "flex"
-            response.candidates[0].content.parts[0].text = json.dumps({"content": f"form {{ display: {layout}; }}"})
+            content = "export const bad = true;" if author_calls == ["coder"] else "form { display: flex; }"
+            response.candidates[0].content.parts[0].text = json.dumps({"content": content})
         return response
 
     monkeypatch.setattr(AsyncModels, "generate_content", AsyncMock(side_effect=structured_gemini(generate)))
@@ -262,22 +298,12 @@ def test_browser_only_checks_use_real_chrome_and_route_style_repairs_directly(se
         run = client.portal.call(app.state.runs.start, ws.id, "Style the form", [])
         client.portal.call(app.state.scheduler.wait_idle)
         result = storage.get_run(ws.id, run.id)
-        if result.error and "Headless Chrome is unavailable" in result.error:
-            pytest.skip("Chrome/Chromium is not available in the test environment")
         checks = storage.list_check_executions(RunContext(ws.id, run.id))
-        if selector == ".missing":
-            assert result.status == "blocked" and "only changes CSS" in result.error
-            assert result.continuation["resume_node"] == "plan" and result.repair_count == 0
-            assert len(checks) == 1 and checks[0].missing_selectors == [selector]
-            assert not author_calls
-            return
         assert result.status == "completed", result.error
         assert result.repair_count == 1
-        assert [c.command for c in checks] == [BROWSER_CHECK_COMMAND] * 4
-        assert [(c.passed, c.failed) for c in checks] == [(1, 1), (1, 1), (2, 0), (2, 0)]
-        assert "Stylesheet styles.css loaded." in checks[0].log
-        assert "observed 'block'" in checks[1].log
-        assert "observed 'flex'" in checks[-1].log
+        assert [c.command for c in checks] == [STYLELINT_COMMAND] * 4
+        assert [(c.passed, c.failed) for c in checks] == [(1, 0), (0, 1), (1, 0), (1, 0)]
+        assert "Unknown word" in checks[1].log
         assert author_calls == ["coder", "coder"]
         assert not (project / "package.json").exists()
 
@@ -850,6 +876,41 @@ def test_prior_feature_regression_routes_to_coder_with_failed_test(settings, mon
     assert [test["path"] for test in handoff["tests"]] == ["current.test.js", "prior.test.js"]
     assert handoff["execution"]["regression"] is True
     assert TDDRun.resume_at({"resume_node": "regression_diagnose"}) == "verify"
+
+
+def test_existing_baseline_test_regression_routes_to_coder(settings, monkeypatch):
+    storage = create_app(settings).state.storage
+    ws = storage.create_workspace("Existing test regression")
+    run = storage.create_run(ws.id, "Keep existing addition", [])
+    ctx = RunContext(ws.id, run.id)
+    project = storage.project_dir(ctx)
+    source = project / "math.cjs"
+    source.write_text("exports.add = (a, b) => a + b; exports.multiply = (a, b) => a * b;")
+    (project / "existing.test.js").write_text(
+        "const test = require('node:test'); const assert = require('node:assert/strict'); "
+        "test('existing addition', () => assert.equal(require('./math.cjs').add(1, 2), 3));"
+    )
+    assert asyncio.run(run_checks(storage, ctx)).outcome == "passed"
+    (project / "current.test.js").write_text(
+        "const test = require('node:test'); const assert = require('node:assert/strict'); "
+        "test('multiplication', () => assert.equal(require('./math.cjs').multiply(2, 3), 6));"
+    )
+    source.write_text("exports.add = () => 0; exports.multiply = (a, b) => a * b;")
+    feature = planned_feature(tests=["current.test.js"], implementation=["math.cjs"])
+
+    async def diagnose(_self, task, phase, **_kwargs):
+        assert phase == "Green" and task["test"]["path"] == "existing.test.js"
+        return Assessment(decision=Decision.IMPLEMENTATION_DEFECT, reason="Current code broke existing addition.")
+
+    monkeypatch.setattr("ai_coder.agents.tester.Tester.assess_execution", diagnose)
+    workflow = TDDRun(storage, None, settings, ctx)
+    state = {"spec": "Preserve existing addition", "features": [feature], "index": 0,
+             "phase": "Green", "resume_node": "", "existing_files": ["existing.test.js", "math.cjs"]}
+    command = asyncio.run(workflow.verify(state))
+    assert command.goto == "code"
+    assert command.update["execution"]["testFile"] == "existing.test.js"
+    assert command.update["execution"]["regression"] is True
+    assert storage.get_run(ws.id, run.id).repair_count == 1
 
 
 def test_node_exit_timeout_releases_next_run_in_workspace(settings, tmp_path, monkeypatch):

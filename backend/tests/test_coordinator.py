@@ -127,6 +127,41 @@ def test_chat_without_workspace_uses_runtime_without_reading_a_run(monkeypatch):
     assert response["usage"]["totalTokens"] == 3
 
 
+def test_chat_reads_only_listed_files_in_selected_workspace(client, monkeypatch):
+    storage = client.app.state.storage
+    selected = client.post("/api/workspaces", json={"name": "Selected"}).json()["id"]
+    other = client.post("/api/workspaces", json={"name": "Other"}).json()["id"]
+    selected_project = storage.project_dir(SimpleNamespace(workspace_id=selected))
+    other_project = storage.project_dir(SimpleNamespace(workspace_id=other))
+    (selected_project / "app.js").write_text("export const name = 'selected';", encoding="utf-8")
+    (other_project / "secret.js").write_text("other workspace", encoding="utf-8")
+    (selected_project / "binary.dat").write_bytes(b"\xff")
+    (selected_project / "large.js").write_text("x" * 30_001, encoding="utf-8")
+    (selected_project / "outside.js").symlink_to(other_project / "secret.js")
+
+    async def fake_invoke(model, prompt, messages, tools, timeout):
+        by_name = {item.name: item for item in tools}
+        assert "use listFiles and readFile" in prompt
+        files = await by_name["listFiles"].ainvoke({})
+        assert {file["path"] for file in files} == {"app.js", "binary.dat", "large.js"}
+        assert await by_name["readFile"].ainvoke({"path": "app.js"}) == "export const name = 'selected';"
+        for path in ("../secret.js", "secret.js", "outside.js"):
+            assert "not a listed project file" in await by_name["readFile"].ainvoke({"path": path})
+        assert "not a UTF-8" in await by_name["readFile"].ainvoke({"path": "binary.dat"})
+        assert "chat read limit" in await by_name["readFile"].ainvoke({"path": "large.js"})
+        return {"messages": [AIMessage(content="The app exports name.", response_metadata={
+            "usage": {"apiCalls": 1, "inputTokens": 1, "outputTokens": 1, "totalTokens": 2},
+            "model": "fixture", "resolvedModel": "fixture", "timing": {},
+        })]}
+
+    monkeypatch.setattr(runtime_module, "invoke", fake_invoke)
+    response = client.post("/api/chat", json={
+        "workspaceId": selected, "messages": [{"role": "user", "content": "What is in app.js?"}],
+    })
+    assert response.status_code == 200, response.text
+    assert response.json()["message"]["content"] == "The app exports name."
+
+
 def test_cancelling_coordinator_stops_the_run_started_by_its_tool(monkeypatch):
     async def exercise():
         started = asyncio.Event()

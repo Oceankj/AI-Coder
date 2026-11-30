@@ -15,20 +15,19 @@ from ai_coder.agents.runtime import AgentExecutionError
 from ai_coder.models import AgentRole
 from ai_coder.structured_types import NonBlankText
 from ai_coder.workspaces.browser import BROWSER_STARTER_FILES
-from ai_coder.workspaces.browser_checks import ComputedStyleCheck, StylesheetPath
 from ai_coder.workspaces.permissions import TEST_FILE_SUFFIX, can_write
 from ai_coder.workspaces.service import InvalidPathError, validate_relative_path
 
 
 TestPath = Annotated[str, Field(json_schema_extra={"pattern": escape(TEST_FILE_SUFFIX) + "$"})]
+StylesheetPath = Annotated[str, Field(pattern=r"\.css$")]
 
 
 class FeatureChecks(BaseModel):
     model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
 
     testFiles: list[TestPath] = Field(description="Node test files that verify feature behavior.")
-    stylesheets: list[StylesheetPath] = Field(description="Local CSS files that must load on index.html.")
-    computedStyles: list[ComputedStyleCheck] = Field(description="Objective CSS requirements on index.html.")
+    stylesheets: list[StylesheetPath] = Field(description="Local CSS files checked by Stylelint.")
 
 
 class Feature(BaseModel):
@@ -49,14 +48,14 @@ class Feature(BaseModel):
     )
 
     @property
-    def has_browser_checks(self) -> bool:
-        return bool(self.checks.stylesheets or self.checks.computedStyles)
+    def has_css_checks(self) -> bool:
+        return bool(self.checks.stylesheets)
 
     def to_handoff(self) -> dict:
         handoff = self.model_dump(exclude={"checks"}, exclude_none=True)
         handoff["testFiles"] = self.checks.testFiles
-        if self.has_browser_checks:
-            handoff["browserChecks"] = self.checks.model_dump(exclude={"testFiles"})
+        if self.has_css_checks:
+            handoff["cssFiles"] = self.checks.stylesheets
         return handoff
 
 
@@ -69,7 +68,7 @@ class Plan(BaseModel):
 
     @property
     def is_browser_app(self):
-        return self.browserApp or any(feature.has_browser_checks for feature in self.features) or any(
+        return self.browserApp or any(feature.has_css_checks for feature in self.features) or any(
             path.lower().endswith(".html") for feature in self.features for path in feature.implementationFiles
         )
 
@@ -95,10 +94,13 @@ def _validate_plan(plan: Plan, *, limit: int, pending_count: int | None, existin
         available_paths.update(feature.implementationFiles)
     if plan.is_browser_app and "index.html" not in existing_files:
         available_paths.update(BROWSER_STARTER_FILES)
+    available_css = set(existing_files)
+    if plan.is_browser_app and "index.html" not in existing_files:
+        available_css.update(BROWSER_STARTER_FILES)
     for feature in plan.features:
         test_files = feature.checks.testFiles
-        if not (test_files or feature.has_browser_checks):
-            raise AgentExecutionError(f"Planner feature {feature.title!r} requires at least one test or browser check.")
+        if not (test_files or feature.has_css_checks):
+            raise AgentExecutionError(f"Planner feature {feature.title!r} requires at least one test or CSS file check.")
         if len(set(test_files)) != len(test_files):
             raise AgentExecutionError("Planner testFiles must be unique per feature.")
         if len(set(feature.implementationFiles)) != len(feature.implementationFiles):
@@ -109,6 +111,7 @@ def _validate_plan(plan: Plan, *, limit: int, pending_count: int | None, existin
         for path in feature.implementationFiles:
             if not can_write(AgentRole.CODER, _plan_path(path, "implementationFiles")):
                 raise AgentExecutionError("Planner implementationFiles must exclude tests and managed dependency paths.")
+        available_css.update(feature.implementationFiles)
         for path in feature.relatedFiles:
             _plan_path(path, "relatedFiles")
         # relatedFiles is optional reading context, not a file creation plan.
@@ -116,6 +119,8 @@ def _validate_plan(plan: Plan, *, limit: int, pending_count: int | None, existin
         feature.relatedFiles = [path for path in feature.relatedFiles if path in available_paths]
         for path in feature.checks.stylesheets:
             _plan_path(path, "stylesheets")
+            if path not in available_css:
+                raise AgentExecutionError(f"Planner stylesheet {path!r} must exist or be created by this feature or an earlier feature.")
 
 
 def _plan_path(path: str, field: str) -> str:
@@ -163,7 +168,7 @@ class Planner:
             "when an explicit format is needed. "
             "For browser UI set browserApp and specify DOM selectors, a callable initializer and storage keys when needed. "
             "Fill checks.testFiles for user interactions and other behavior. "
-            "Use checks.stylesheets and checks.computedStyles only for stylesheet loading and objective CSS requirements on index.html. "
+            "List CSS files to validate with Stylelint in checks.stylesheets. Do not invent browser style assertions. "
             "Use [] for unused check types. Give Coder the files needed to pass each check. "
             "Without a root index.html, the starter supplies index.html with #app, styles.css, "
             "and app.js exporting init(mount). The page calls init(#app) on load. "

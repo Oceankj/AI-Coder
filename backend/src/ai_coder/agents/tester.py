@@ -81,7 +81,7 @@ class Tester:
             "Test only the current feature's criteria and preserve valid existing cases. "
             "Do not test behavior assigned to a later feature, even if the overall spec mentions it. "
             "Use feature.publicInterface when provided. "
-            "The workflow checks browserChecks separately. Use Node tests for the remaining behavior. "
+            "The workflow checks CSS syntax with Stylelint separately. Use Node tests for behavior. "
             "Do not use laterImplementationFiles, including via dynamic import or require. "
             "Register each case in this test file unconditionally. Trigger the behavior under test and "
             "fail if its handler is missing. Use approvedPackages or testPackages for dependencies."
