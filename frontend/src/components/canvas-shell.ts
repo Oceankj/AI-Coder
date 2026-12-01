@@ -1,6 +1,6 @@
 // Author: Ching Kao
 // Student ID: 85768427
-import { button } from "../ui";
+import { button, element } from "../ui";
 export function createCanvasShell(root: HTMLElement) {
   root.innerHTML = `
     <div class="app-layout">
@@ -10,6 +10,14 @@ export function createCanvasShell(root: HTMLElement) {
       </main>
     </div>`;
   const get = (selector: string) => root.querySelector<HTMLElement>(selector)!;
+  if (!import.meta.env.DEV || import.meta.env.VITE_ENABLE_MSW === "false") {
+    const backend = new URL(import.meta.env.VITE_API_BASE_URL || "/api", location.href);
+    const spotify = element("a", "canvas-label", "Spotify");
+    spotify.href = new URL("/spotify/", backend).href;
+    spotify.target = "_blank";
+    spotify.rel = "noopener noreferrer";
+    get(".canvas-toolbar").append(spotify);
+  }
   const toggle = button("Collapse Workspaces", "panel");
   toggle.setAttribute("aria-controls", "workspace-sidebar");
   get("#sidebar-toggle").append(toggle);
