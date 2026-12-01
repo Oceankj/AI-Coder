@@ -28,6 +28,33 @@ from ai_coder.agents.planner import Feature, Plan, _validate_plan
 from ai_coder.models import RunContext
 from ai_coder.workspaces.style_checks import STYLELINT_COMMAND
 from ai_coder.workspaces.checks import run_checks
+from ai_coder.workspaces.spotify import SPOTIFY_CAPABILITY
+
+
+def test_spotify_request_supplies_contract_to_planner_and_workers(settings, tmp_path, monkeypatch):
+    feature = Plan.model_validate({
+        "spec": "Search Spotify in the browser",
+        "browserApp": True,
+        "features": [{
+            "title": "Spotify search", "criteria": ["Find tracks"],
+            "implementationFiles": ["app.js"],
+            "checks": {"testFiles": ["test/app.test.js"], "stylesheets": []},
+        }],
+    })
+    plan = AsyncMock(return_value=feature)
+    monkeypatch.setattr("ai_coder.agents.planner.Planner.specify", plan)
+    run = SimpleNamespace(provider="codex", input=SimpleNamespace(
+        to_json=lambda: {"description": "Search Spotify for tracks", "requirements": []},
+    ))
+    storage = SimpleNamespace(get_run=lambda *_: run, list_project_files=lambda _: [],
+                              workspace_dir=lambda _: tmp_path)
+    workflow = TDDRun(storage, object(), settings, RunContext("workspace", "run"))
+    state = asyncio.run(workflow.specify({}))
+    contract = plan.await_args.args[0]["spotifyRuntime"]
+    assert "/spotify/runtime/search" in contract
+    assert "/spotify/runtime/draft" in contract
+    assert (tmp_path / SPOTIFY_CAPABILITY).is_file()
+    assert workflow.feature_input(state)["spotifyRuntime"] == contract
 
 
 def test_stored_feature_uses_planner_schema_when_revising():

@@ -51,6 +51,48 @@ Supported backend env names are defined once in `config.EnvVar` (`StrEnum`);
 the settings loader and test environment cleanup both use that definition.
 When connecting a separately running frontend, explicitly permit its origin.
 
+### Spotify search, playlist import, and sync
+
+Create a Web API app in the [Spotify Developer Dashboard](https://developer.spotify.com/dashboard).
+Register the exact callback URL and set these values in `backend/.env.local`:
+
+```dotenv
+SPOTIFY_CLIENT_ID=your-app-client-id
+SPOTIFY_REDIRECT_URI=http://127.0.0.1:8000/spotify/callback
+```
+
+Use the actual backend port and a loopback IP for local development. Spotify's
+[Development Mode](https://developer.spotify.com/documentation/web-api/concepts/quota-modes)
+requires the app owner to have Premium and authorizes only the users allowed for the app.
+
+Open **Spotify** in the Canvas toolbar with the real backend enabled, or open
+`http://127.0.0.1:8000/spotify/` directly. Connect your account, search by song
+or artist, add tracks to a draft, and choose **Sync private playlist to Spotify**.
+Tracks are written in the order you added them. The result links to Spotify.
+
+The backend exposes `searchSpotifyTracks`, `listSpotifyPlaylists`,
+`listSpotifyPlaylistTracks`, and `createSpotifyPlaylist` through FastMCP in a
+user-scoped session. It grants the write tool only after a user confirms sync.
+Spotify results are rendered on the page and stay outside model context and
+generation records. The backend keeps authorization and the draft in memory
+until disconnect, expiration, or server restart. Disconnect clears the local
+session. To revoke the grant itself, remove the app under your Spotify account's
+app permissions. This panel assembles its draft from real Spotify search results.
+
+To use Spotify from the generated site, include Spotify in the workspace's
+generation request. The Planner and workers receive the browser contract.
+The backend-issued workspace preview exposes a discovery URL and can call
+Spotify search and page through the user's playlists and playlist tracks using
+the signed-in browser session. Reconnect Spotify to grant playlist-read
+permissions. Spotify currently restricts playlist items to playlists the user
+owns or collaborates on. An embedded preview asks
+Canvas to show a link when Spotify sign-in or playlist review is needed.
+The generated site can stage a draft, and the backend creates the playlist
+when the user confirms the reviewed tracks. Use the explicit loopback address
+for both Canvas and the local backend so the browser shares the sign-in session
+with the preview. A downloaded project needs the AI Coder preview to use this
+integration.
+
 After `pyproject.toml` changes, rerun `.venv/bin/python -m pip install -e ".[dev]"`.
 Startup deliberately does not install packages. A missing `.venv` produces setup
 instructions; a missing package requires reinstalling dependencies. If the port

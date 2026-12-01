@@ -2,6 +2,8 @@
 # Student ID: 85768427
 """Check the generated preview's origin, asset scope and storage stability."""
 
+import json
+from dataclasses import replace
 from urllib.error import HTTPError, URLError
 from urllib.request import Request, urlopen
 
@@ -9,6 +11,33 @@ import pytest
 from fastapi.testclient import TestClient
 
 from ai_coder.main import create_app
+from ai_coder.workspaces.spotify import SPOTIFY_CAPABILITY
+
+
+def test_only_opted_in_previews_can_discover_and_call_spotify(settings):
+    app = create_app(replace(settings, spotify_client_id="test-client"))
+    with TestClient(app, base_url="http://127.0.0.1:8000") as client:
+        workspace = client.post("/api/workspaces", json={"name": "Spotify preview"}).json()
+        directory = settings.workspaces_root / workspace["id"]
+        (directory / "project" / "index.html").write_text("<h1>Preview</h1>")
+        url = client.get(f"/api/workspaces/{workspace['id']}/preview").json()["url"]
+        headers = {"Origin": url.rstrip("/")}
+        config = url + "_ai-coder/spotify.json"
+        with pytest.raises(HTTPError) as error:
+            urlopen(config, timeout=3)
+        assert error.value.code == 404
+        route = "/spotify/runtime/search?query=song"
+        assert client.get(route, headers=headers).status_code == 403
+
+        (directory / SPOTIFY_CAPABILITY).touch()
+        with urlopen(config, timeout=3) as response:
+            assert json.load(response) == {"origin": "http://127.0.0.1:8000"}
+        with urlopen(url, timeout=3) as response:
+            assert "connect-src 'self' http://127.0.0.1:8000;" in response.headers["Content-Security-Policy"]
+        connect = client.get(route, headers=headers)
+        assert connect.status_code == 401
+        assert connect.headers["Access-Control-Allow-Origin"] == headers["Origin"]
+        assert connect.json()["openUrl"] == "http://127.0.0.1:8000/spotify/"
 
 
 def test_removing_workspace_closes_its_preview(settings):

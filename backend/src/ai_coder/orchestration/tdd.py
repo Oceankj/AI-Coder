@@ -31,6 +31,7 @@ from ai_coder.workspaces.environment import (
     BROWSER_TEST_PACKAGES, PackageInstallError, PackageRequested, missing_npm_package, install_approved_packages,
 )
 from ai_coder.workspaces.permissions import authorize_read, can_read, is_test_file
+from ai_coder.workspaces.spotify import SPOTIFY_CAPABILITY, SPOTIFY_CONTRACT
 
 
 Route = Literal["tests", "code", "advance", "pause"]
@@ -81,6 +82,7 @@ class State(TypedDict, total=False):
     phase: Phase
     file_index: int
     browser_starter: bool
+    spotify_enabled: bool
     existing_files: list[str]
     viability_repairs: dict
 
@@ -120,6 +122,12 @@ class TDDRun:
             "request": self.run_record().input.to_json(),
             "clarification": state.get("clarification"),
         }
+        spotify_marker = self.storage.workspace_dir(self.ctx.workspace_id) / SPOTIFY_CAPABILITY
+        request_text = " ".join([payload["request"]["description"], *payload["request"]["requirements"],
+                                 payload["clarification"] or ""])
+        enable_spotify = spotify_marker.is_file() or bool(re.search(r"\bSpotify\b", request_text, re.I))
+        if enable_spotify:
+            payload["spotifyRuntime"] = SPOTIFY_CONTRACT
         existing_paths = [file.path for file in self.storage.list_project_files(self.ctx)]
         limit = self.settings.max_features
         if legacy:
@@ -137,6 +145,8 @@ class TDDRun:
         plan = await Planner(self.runtime).specify(
             payload, limit=limit, existing_paths=existing_paths, project_files=context_files, task_record=TaskRecord(),
         )
+        if enable_spotify:
+            spotify_marker.touch()
         features = [feature.to_handoff() for feature in plan.features]
         if legacy:
             features = previous[:index] + [
@@ -152,6 +162,7 @@ class TDDRun:
         return {
             "spec": spec,
             "features": features,
+            "spotify_enabled": enable_spotify,
             "browser_starter": state.get("browser_starter", False) or (
                 plan.is_browser_app and "index.html" not in existing_paths
             ),
@@ -172,6 +183,8 @@ class TDDRun:
         }
         if state.get("browser_starter"):
             task["browserStarter"] = {"files": list(BROWSER_STARTER_FILES), "mount": "#app", "module": "app.js"}
+        if state.get("spotify_enabled"):
+            task["spotifyRuntime"] = SPOTIFY_CONTRACT
         return task
 
     def fixed_test_packages(self, state):

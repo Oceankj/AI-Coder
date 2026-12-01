@@ -14,6 +14,7 @@ import asyncio
 import logging
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
+from urllib.parse import urlsplit
 
 from fastapi import FastAPI
 
@@ -24,6 +25,7 @@ from ai_coder.api.routes import router
 from ai_coder.api.chat import router as chat_router
 from ai_coder.api.records import router as records_router
 from ai_coder.api.middleware import install_middleware
+from ai_coder.api.spotify import create_spotify_router
 from ai_coder.llm.codex import CodexAdapter
 from ai_coder.llm.gemini import GeminiAdapter
 from ai_coder.llm.gateway import LLMGateway
@@ -55,7 +57,9 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         responses=JsonlRecords(settings.llm_response_path, private=True))
     workflow = TDDWorkflow(storage, llm, settings)
     scheduler = RunScheduler(workflow)
-    previews = WorkspacePreviews(settings.cors_origins)
+    spotify_callback = urlsplit(settings.spotify_redirect_uri)
+    spotify_origin = f"{spotify_callback.scheme}://{spotify_callback.netloc}" if settings.spotify_client_id else ""
+    previews = WorkspacePreviews(settings.cors_origins, spotify_origin)
 
     @asynccontextmanager
     async def lifespan(_: FastAPI) -> AsyncIterator[None]:
@@ -93,5 +97,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     app.include_router(router)
     app.include_router(chat_router)
     app.include_router(records_router)
+    app.include_router(create_spotify_router(settings.spotify_client_id, settings.spotify_redirect_uri,
+                                             allows_preview=previews.allows_spotify))
     install_middleware(app, settings)
     return app

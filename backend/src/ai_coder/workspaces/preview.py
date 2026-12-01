@@ -4,6 +4,7 @@
 
 from __future__ import annotations
 
+import json
 import shutil
 import tempfile
 from functools import partial
@@ -14,6 +15,7 @@ from urllib.parse import unquote, urlsplit
 
 from ai_coder.workspaces.permissions import is_test_file
 from ai_coder.workspaces.service import InvalidPathError, resolve_project_path
+from ai_coder.workspaces.spotify import SPOTIFY_CAPABILITY
 
 
 LOOPBACK = "127.0.0.1"
@@ -63,9 +65,10 @@ def public_project_asset(project: Path, name: str) -> tuple[Path, str]:
 class ProjectPreviewHandler(BaseHTTPRequestHandler):
     """Serve public assets only, with no dependency folders or backend access."""
 
-    def __init__(self, *args, project: Path, frame_ancestors: str, **kwargs):
+    def __init__(self, *args, project: Path, frame_ancestors: str, spotify_origin: str, **kwargs):
         self.project = project
         self.policy = PROJECT_CONTENT_POLICY + f"frame-ancestors {frame_ancestors}"
+        self.spotify_origin = spotify_origin if (project.parent / SPOTIFY_CAPABILITY).is_file() else ""
         super().__init__(*args, **kwargs)
 
     def do_GET(self):
@@ -82,6 +85,17 @@ class ProjectPreviewHandler(BaseHTTPRequestHandler):
             return
         try:
             name = unquote(urlsplit(self.path).path.removeprefix("/"), errors="strict") or "index.html"
+            if name == "_ai-coder/spotify.json":
+                if not self.spotify_origin:
+                    self.send_error(404)
+                    return
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Cache-Control", "no-store")
+                self.end_headers()
+                if body:
+                    self.wfile.write(json.dumps({"origin": self.spotify_origin}).encode())
+                return
             asset, media_type = public_project_asset(self.project, name)
             source = asset.open("rb")
         except (InvalidPathError, OSError, RuntimeError, UnicodeError, ValueError):
@@ -91,7 +105,10 @@ class ProjectPreviewHandler(BaseHTTPRequestHandler):
         with source:
             self.send_response(200)
             self.send_header("Content-Type", media_type)
-            self.send_header("Content-Security-Policy", self.policy)
+            policy = self.policy
+            if self.spotify_origin:
+                policy = policy.replace("connect-src 'self';", f"connect-src 'self' {self.spotify_origin};")
+            self.send_header("Content-Security-Policy", policy)
             self.send_header("Cache-Control", "no-store")
             self.send_header("X-Content-Type-Options", "nosniff")
             self.send_header("Referrer-Policy", "no-referrer")
@@ -106,9 +123,10 @@ class ProjectPreviewHandler(BaseHTTPRequestHandler):
 class WorkspacePreviews:
     """Start workspace previews on demand and release all listeners on shutdown."""
 
-    def __init__(self, cors_origins: tuple[str, ...]):
+    def __init__(self, cors_origins: tuple[str, ...], spotify_origin: str = ""):
         self._servers: dict[Path, ThreadingHTTPServer] = {}
         self._lock = Lock()
+        self._spotify_origin = spotify_origin
         origins = []
         for value in cors_origins:
             parsed = urlsplit(value)
@@ -136,7 +154,8 @@ class WorkspacePreviews:
             saved_port = 0
         if not 1024 <= saved_port <= 65535:
             saved_port = 0
-        handler = partial(ProjectPreviewHandler, project=project, frame_ancestors=self._frame_ancestors)
+        handler = partial(ProjectPreviewHandler, project=project, frame_ancestors=self._frame_ancestors,
+                          spotify_origin=self._spotify_origin)
         try:
             server = ThreadingHTTPServer((LOOPBACK, saved_port), handler)
         except OSError:
@@ -164,6 +183,12 @@ class WorkspacePreviews:
         if server is not None:
             server.shutdown()
             server.server_close()
+
+    def allows_spotify(self, origin: str) -> bool:
+        with self._lock:
+            return any(origin == f"http://{LOOPBACK}:{server.server_port}"
+                       and (project.parent / SPOTIFY_CAPABILITY).is_file()
+                       for project, server in self._servers.items())
 
     def close(self):
         """Stop active preview listeners before the backend exits."""

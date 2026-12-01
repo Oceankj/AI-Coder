@@ -55,6 +55,8 @@ class EnvVar(StrEnum):
     GROQ_MODEL = "GROQ_MODEL"
     GROQ_TIMEOUT_SECONDS = "GROQ_TIMEOUT_SECONDS"
     YOUTUBE_API_KEY = "YOUTUBE_API_KEY"
+    SPOTIFY_CLIENT_ID = "SPOTIFY_CLIENT_ID"
+    SPOTIFY_REDIRECT_URI = "SPOTIFY_REDIRECT_URI"
     GEMINI_API_KEY = "GEMINI_API_KEY"
     GEMINI_MODEL = "GEMINI_MODEL"
     GEMINI_TIMEOUT_SECONDS = "GEMINI_TIMEOUT_SECONDS"
@@ -100,6 +102,8 @@ class Settings:
     # for a task being stuck.
     groq_timeout_seconds: float = 180.0
     youtube_api_key: str = field(default="", repr=False)
+    spotify_client_id: str = ""
+    spotify_redirect_uri: str = "http://127.0.0.1:8000/spotify/callback"
     codex_executable: str = "codex"
     codex_model: str = "gpt-5.6-luna"
     codex_timeout_seconds: float = 150.0
@@ -132,6 +136,8 @@ def load_settings() -> Settings:
         groq_model=env(EnvVar.GROQ_MODEL, defaults.groq_model).strip() or defaults.groq_model,
         groq_timeout_seconds=_positive_float(EnvVar.GROQ_TIMEOUT_SECONDS, env(EnvVar.GROQ_TIMEOUT_SECONDS), defaults.groq_timeout_seconds),
         youtube_api_key=env(EnvVar.YOUTUBE_API_KEY, "").strip(),
+        spotify_client_id=env(EnvVar.SPOTIFY_CLIENT_ID, "").strip(),
+        spotify_redirect_uri=env(EnvVar.SPOTIFY_REDIRECT_URI, defaults.spotify_redirect_uri).strip(),
         gemini_api_key=env(EnvVar.GEMINI_API_KEY, "").strip(),
         gemini_model=env(EnvVar.GEMINI_MODEL, defaults.gemini_model).strip() or defaults.gemini_model,
         gemini_timeout_seconds=_positive_float(EnvVar.GEMINI_TIMEOUT_SECONDS, env(EnvVar.GEMINI_TIMEOUT_SECONDS), defaults.gemini_timeout_seconds),
