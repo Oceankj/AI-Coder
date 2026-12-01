@@ -15,7 +15,7 @@ Workspace chat enters through the Coordinator. LangGraph runs the Planner, Teste
 | Runtime agents | Coordinator, Planner, Tester and Coder. |
 | Generated application | Native HTML/CSS/JavaScript with a fixed `node:test` runner. Extra registry npm packages require user approval. |
 | Backend framework | FastAPI (Python 3.11+), serving the contract in [interfaces.md](./interfaces.md) on port 8000. |
-| MCP | Official `mcp` Python SDK (FastMCP), **stdio** transport. Each agent session starts its own MCP server subprocess. |
+| MCP | Official `mcp` Python SDK (FastMCP), **stdio** transport. Each Tester or Coder authoring step starts one role-bound MCP server subprocess and saves the returned file with its `writeFile` tool. An agent that receives the `readFile` fallback starts its own role-bound server for that conversation. |
 | LLM | Google Gemini via the `google-genai` SDK (AI Studio, free tier). Automatic function calling is disabled; the agent runtime runs its own tool loop so every model call is counted. |
 | API keys | Each member uses their own AI Studio key (`GEMINI_API_KEY` in an uncommitted `.env`). The demo uses one key with its daily quota left unused beforehand. |
 | Testing strategy | Black-box: the Tester writes tests from the requirements and the Planner's interface spec, without reading the implementation. Only the Coder changes code during repairs. |
@@ -29,7 +29,7 @@ Workspace chat enters through the Coordinator. LangGraph runs the Planner, Teste
 
 The [Coordinator and TDD workflow diagrams](coordinator-tdd.md) describe the current production flow. The browser calls HTTP for chat, workspace and run reads, progress, file previews, usage records, and ZIP download. `POST /api/chat` is the run creation entry point: the Coordinator calls `startRun` or `resumeRun` through the internal `RunService`.
 
-LangGraph passes task context to Planner, Tester, and Coder and records their results in storage. The workflow supplies bounded contents and writes role-authorized targets. Workers can request additional reads through the same file-permission boundary as MCP. The deterministic Red and Green nodes call the shared Node test execution service directly; the MCP `runChecks` tool remains available to Tester but is not used by the graph. All model calls share the LLM gateway and call records.
+LangGraph passes task context to Planner, Tester, and Coder and records their results in storage. The workflow supplies bounded contents, then writes each returned file through the role's MCP `writeFile` tool, so the MCP server applies the path and role checks. Workers request omitted context with `readFile`, which also calls the role's MCP server. The workflow still reads task context and Planner's file inventory locally through the same permission functions. The deterministic Red and Green nodes call the shared Node test execution service directly; the MCP `runChecks` tool remains available to Tester but is not used by the graph. All model calls share the LLM gateway and call records.
 
 ### Shared files on disk
 

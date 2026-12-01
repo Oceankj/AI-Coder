@@ -19,6 +19,7 @@ from ai_coder.main import create_app
 from ai_coder.models import AgentRole, RunContext
 from ai_coder.agents.runtime import AgentExecutionError
 from ai_coder.agents.tools import FileContent
+from ai_coder.mcp.client import AgentMCPClient, MCPServerError
 from ai_coder.mcp.tools.files import FileTools
 from ai_coder.mcp.tools.scope import ToolScope
 from ai_coder.orchestration.tdd import MAX_FILE_CONTEXT_CHARS, TDDRun, WorkflowBlock
@@ -91,8 +92,44 @@ def test_test_read_failure_blocks_instead_of_hiding_evidence(coder_run):
 def test_invalid_file_content_does_not_write_the_target(coder_run):
     files = FileTools(ToolScope(coder_run.storage, coder_run.ctx, AgentRole.CODER))
     with pytest.raises(ValidationError, match="pattern"):
-        coder_run.write_output(files, "add.cjs", FileContent(content=" "), [])
+        coder_run.write_output(None, "add.cjs", FileContent(content=" "), [])
     assert not (files.scope.project_dir / "add.cjs").exists()
+
+
+def test_workflow_writes_go_through_the_role_mcp_server(coder_run):
+    # Real MCP stdio subprocess for the Coder role: an allowed target is
+    # written, and a test file is refused by the server's role permissions.
+    project = coder_run.storage.project_dir(coder_run.ctx)
+    state = {"index": 0}
+
+    async def write_both():
+        async with AgentMCPClient(coder_run.settings.workspaces_root, coder_run.ctx, AgentRole.CODER) as mcp:
+            written = []
+            await coder_run.write_output(mcp, "add.cjs", state, FileContent(content="module.exports = 1;"), written)
+            assert written == ["add.cjs"]
+            with pytest.raises(WorkflowBlock, match="Could not write planned file add.test.js: .*test"):
+                await coder_run.write_output(mcp, "add.test.js", state, FileContent(content="changed"), [])
+
+    original_test = (project / "add.test.js").read_text() if (project / "add.test.js").exists() else None
+    asyncio.run(write_both())
+    assert (project / "add.cjs").read_text() == "module.exports = 1;"
+    current_test = (project / "add.test.js").read_text() if (project / "add.test.js").exists() else None
+    assert current_test == original_test
+    events = coder_run.storage.list_events(coder_run.ctx)
+    assert [e.message for e in events if e.type == "tool_result"] == ["coder → writeFile: completed"]
+
+
+def test_unavailable_mcp_server_blocks_the_authoring_step(coder_run, monkeypatch):
+    async def fail(client):
+        raise MCPServerError("server did not start")
+
+    async def never(*args, **kwargs):
+        raise AssertionError("No agent should run without its MCP server.")
+
+    monkeypatch.setattr(AgentMCPClient, "__aenter__", fail)
+    state = {"spec": "Add", "index": 0, "features": [planned_feature()]}
+    with pytest.raises(WorkflowBlock, match="coder MCP server is unavailable"):
+        asyncio.run(coder_run.generate_files(state, "code", AgentRole.CODER, ["add.cjs"], never))
 
 
 @pytest.mark.parametrize(

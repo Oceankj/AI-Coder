@@ -19,6 +19,7 @@ from ai_coder.agents.tools import FileSnapshot
 from ai_coder.agents.tester import Assessment, Decision, Tester
 from ai_coder.llm.errors import LLMError
 from ai_coder.models import RUN_STOP_REQUESTED, AgentRole, TaskFeature
+from ai_coder.mcp.client import AgentMCPClient, MCPServerError
 from ai_coder.mcp.tools.files import FileTools
 from ai_coder.mcp.tools.scope import ToolScope
 from ai_coder.workspaces.browser import (
@@ -548,7 +549,18 @@ class TDDRun:
         )
 
     async def generate_files(self, state, step, role, paths, generate):
+        # Each authoring step writes through the role's MCP server (one stdio
+        # subprocess for the step), so MCP applies the same path and role
+        # checks as an agent's own writeFile call. Task context is still read
+        # locally with the same role permissions.
         files = FileTools(ToolScope(self.storage, self.ctx, role))
+        try:
+            async with AgentMCPClient(self.settings.workspaces_root, self.ctx, role) as mcp:
+                await self._generate_files(state, step, files, mcp, paths, generate)
+        except MCPServerError as error:
+            raise WorkflowBlock(f"The {role.value} MCP server is unavailable.") from error
+
+    async def _generate_files(self, state, step, files, mcp, paths, generate):
         feature = state["features"][state["index"]]
         start = state.get("file_index", 0)
         for index, path in enumerate(paths[start:], start=start):
@@ -562,7 +574,7 @@ class TDDRun:
                 try:
                     await generate(
                         self.file_input(attempt, files, feature, path),
-                        apply_output=partial(self.write_output, files, path, attempt),
+                        apply_output=partial(self.write_output, mcp, path, attempt),
                         task_record=self.task_record(attempt),
                     )
                     break
@@ -631,19 +643,20 @@ class TDDRun:
             task["clarification"] = state["clarification"]
         return task
 
-    async def write_output(self, files, path, state, result, written_paths):
+    async def write_output(self, mcp, path, state, result, written_paths):
+        """Validate a returned file, then save it with the role's MCP writeFile tool."""
         if path.lower().endswith(".css"):
             check = await run_stylelint(self.storage, self.ctx, [path], candidate=result.content)
             self.storage.record_checks(self.ctx, check, feature_number=state["index"] + 1,
                                        phase="Before write", scope="CSS")
             if check.outcome != "passed":
                 raise RejectedStylesheet({**check.to_json(), "stylesheet": path})
-        try:
-            files.write_file(path, result.content)
-        except (OSError, ValueError) as error:
-            raise WorkflowBlock(f"Could not write planned file {path}.") from error
+        written = await mcp.call_tool("writeFile", {"path": path, "content": result.content})
+        if written.is_error:
+            # The MCP tool error names the path or permission rule, never file contents.
+            raise WorkflowBlock(f"Could not write planned file {path}: {written.text}")
         written_paths.append(path)
-        role = files.scope.role
+        role = mcp.role
         self.storage.append_event(self.ctx, "tool_result", f"{role.value} → writeFile: completed", role=role)
 
     def advance(self, state):

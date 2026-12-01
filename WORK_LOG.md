@@ -9,9 +9,21 @@
 
 ### 未解決
 
-（目前沒有）
+- **main（3a9c410）上有 5 個測試本來就失敗**（2026-12-02 發現）
+  在 Node 22.21 上跑 `pytest`：490 通過、5 失敗，`feat/mcp-file-io` 改動前後都是同樣這 5 個。
+  - `test_coder_handoff.py` 的 2 個 browser starter 測試：Stylelint 檢查時找不到 `stylelint` 套件（`package_json_reader`），回歸檢查失敗。
+  - `test_multiple_implementation_files_get_one_call_each`、`test_groq.py` 的 2 個 Red/Green 測試：腳本化的模型回應和實際呼叫的順序對不上，run 被擋下。
+  還沒查到根本原因，需要跟 Ching 確認他的環境是否也會失敗。
 
 ### 已解決
+
+- **正式執行時 agent 完全沒經過 MCP**（2026-12-02 發現，同日在 `feat/mcp-file-io` 解決）
+  PR #12 之後，流程直接呼叫 Python 的 `FileTools` 寫檔，agent 的 `readFile` 也一樣，MCP server 只有測試在用。作業要求「Use MCP for agent communication」，`architecture.md` 也寫錯。
+  解法：
+  - 流程寫檔：每個 Tester/Coder 寫檔步驟開一個該角色的 MCP server，用 `writeFile` 存檔；被權限擋下時帶著 MCP 的錯誤訊息停下來，server 開不起來時停在這一步。
+  - agent 的 `readFile`：改成呼叫該角色 MCP server 的 `readFile`，只有開放檔案工具時才啟動 server。
+  - 還沒改：流程組 prompt 時讀檔、Planner 的檔案清單、診斷時讀測試，仍然在本機用同一套權限函式讀。
+  實測一個 MCP server 啟動約 0.3 秒、`writeFile` 約 3 毫秒。整套測試從 59 秒變 92 秒（模型是腳本化的，寫檔步驟很多）；實際執行時每個寫檔步驟只多約 0.3 秒。
 
 - **agent 沒有時間上限**（2026-11-19 發現，同日解決）
   agent 如果卡住，run 會永遠停在 `running`，同一個 workspace 之後的 run 也會一直排隊。

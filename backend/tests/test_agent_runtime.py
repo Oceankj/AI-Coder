@@ -238,3 +238,57 @@ def test_injected_chat_tools_use_the_shared_invocation_budget(settings, monkeypa
     with pytest.raises(AgentBudgetExceeded, match="tool calls"):
         asyncio.run(runtime.execute("coordinator", "Query", messages=[("user", "Status")], tools=[query_run]))
     assert len(calls) == MAX_AGENT_TOOL_CALLS
+
+
+def test_agent_read_file_tool_goes_through_the_role_mcp_server(settings, monkeypatch):
+    # Real MCP stdio subprocess: the agent's readFile is answered by the
+    # Tester's server, which enforces the Tester's read permissions.
+    storage = FileStorage(settings.workspaces_root)
+    runtime, context = create_runtime(storage, settings, object(), Provider.GEMINI)
+    project = storage.project_dir(context)
+    project.mkdir(parents=True, exist_ok=True)
+    (project / "add.test.js").write_text("test('adds', () => {});\n")
+    (project / "add.js").write_text("module.exports = (a, b) => a + b;\n")
+
+    opened = []
+    enter = runtime_module.AgentMCPClient.__aenter__
+
+    async def record_enter(client):
+        opened.append(client.role)
+        return await enter(client)
+
+    monkeypatch.setattr(runtime_module.AgentMCPClient, "__aenter__", record_enter)
+    results = {}
+
+    async def read_through_tool(model, prompt, messages, tools, timeout):
+        read_file = next(tool for tool in tools if tool.name == "readFile")
+        results["test"] = await read_file.ainvoke({"path": "add.test.js"})
+        results["source"] = await read_file.ainvoke({"path": "add.js"})
+        return {"messages": [AIMessage(content="done")]}
+
+    monkeypatch.setattr(runtime_module, "invoke", read_through_tool)
+    response = asyncio.run(runtime.execute(
+        AgentRole.TESTER, "Read", {"task": "read"}, use_file_tools=True,
+    ))
+
+    assert response.output == "done"
+    assert opened == [AgentRole.TESTER]
+    assert results["test"] == "test('adds', () => {});\n"
+    assert results["source"].startswith("Tool error:")
+    assert "add.js" in results["source"]
+
+
+def test_runtime_without_file_tools_starts_no_mcp_server(settings, monkeypatch):
+    storage = FileStorage(settings.workspaces_root)
+    runtime, _ = create_runtime(storage, settings, object(), Provider.GEMINI)
+
+    async def refuse(client):
+        raise AssertionError("No MCP server should start without file tools.")
+
+    async def answer(model, prompt, messages, tools, timeout):
+        assert [tool.name for tool in tools] == []
+        return {"messages": [AIMessage(content="done")]}
+
+    monkeypatch.setattr(runtime_module.AgentMCPClient, "__aenter__", refuse)
+    monkeypatch.setattr(runtime_module, "invoke", answer)
+    assert asyncio.run(runtime.execute(AgentRole.CODER, "Answer", {"task": "x"})).output == "done"
