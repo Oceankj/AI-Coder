@@ -47,9 +47,11 @@ environment variable.
 | Setting | Variable | Default | Purpose |
 | --- | --- | --- | --- |
 | `workspaces_root` | `AI_CODER_WORKSPACES_ROOT` | `<repo>/workspaces` | Root directory for runtime data |
-| `max_repairs` | `AI_CODER_MAX_REPAIRS` | `3` | Repair rounds allowed per run, **shared by all features** |
+| `max_repairs` | `AI_CODER_MAX_REPAIRS` | `6` | Repair rounds allowed per run (global cap across all features) |
+| `max_repairs_per_feature` | `AI_CODER_MAX_REPAIRS_PER_FEATURE` | `4` | Repair rounds allowed per feature, so one bad feature cannot eat the whole run |
 | `max_features` | `AI_CODER_MAX_FEATURES` | `4` | Most features the Planner may split the work into (1 or more) |
 | `agent_timeout_seconds` | `AI_CODER_AGENT_TIMEOUT_SECONDS` | `600` | Longest one agent may work on one task; more than 0 |
+| `groq_timeout_seconds` | `GROQ_TIMEOUT_SECONDS` | `180` | Timeout for one Groq provider call (connection liveness); the gateway retries transient errors up to 3 attempts, so the worst case per model call stays inside `agent_timeout_seconds` |
 | `setup_timeout_seconds` | `AI_CODER_SETUP_TIMEOUT_SECONDS` | `120` | Timeout for each workspace npm setup command; more than 0 |
 | `cors_origins` | `AI_CODER_CORS_ORIGINS` | `http://127.0.0.1:5173,http://localhost:5173` | Browser origins allowed to call the API |
 
@@ -103,7 +105,7 @@ The backend allows `GET` and `POST` from the configured origins and exposes the
 | 5 | What if a file is not UTF-8? | `415 UNSUPPORTED_FILE`. Generated projects contain only text files in practice. |
 | 6 | What happens to runs interrupted by a backend restart? | On startup, `queued` and `running` runs become `failed` with an explanatory error. |
 | 7 | Where does path validation live? | A basic version in `workspaces/service.py`, shared by the HTTP file route and the MCP file tools; stage 3 extends it with role permissions. |
-| 8 | How many repair rounds? | A budget shared by the whole run, default 3 (`max_repairs`). |
+| 8 | How many repair rounds? | A per-feature budget of 4 (`max_repairs_per_feature`) plus a global cap of 6 per run (`max_repairs`), so one bad feature cannot eat the whole run. Per-feature counts live in `run.json` as `featureRepairCounts`. Transient provider errors do not consume budget: the gateway retries them, and an interrupted turn resumes at the same node. |
 | 9 | What is the agent interface? | `execute(context, recorder)`; each agent creates its own MCP client because the MCP server is started per role. |
 | 10 | One pass for the whole app, or one per feature? | One per feature: the Planner splits the work into at most `max_features` (default 4) features, and each goes Coder → Tester before the next starts. See [Run lifecycle](#run-lifecycle). |
 | 11 | Should an LLM agent assign and monitor the work? | No. Splitting the work needs judgement and is the Planner's job; assigning and monitoring follow fixed rules, so the orchestrator is ordinary code: predictable, testable, and free of API calls. |
@@ -235,7 +237,7 @@ The orchestrator reads the latest task for each role and records its result.
 
 ### `checks.json` — real test executions
 
-Written by MCP `runChecks` after running the supported Node or Jest runner. The orchestrator
+Written by MCP `runChecks` after running the fixed Node runner. The orchestrator
 decides whether tests passed from this file only.
 
 ```json
@@ -288,11 +290,12 @@ Event types written by the backend core:
 | `completed` | Every feature passed | `Run completed.` |
 | `failed` | The run failed for any reason | The same text as the run's `error` |
 
-Agents add `tool_call` before each MCP invocation and `tool_result` afterward
-with `completed` or `failed`. These events contain the role and tool name, not
-file contents or provider error text. If Groq fails after a successful file
-write, `agent_interrupted` records the error code before the runner checks the
-current project.
+Successful agent file writes emit a `tool_result` event such as
+`coder → writeFile: completed` so the project viewer can refresh. Each scoped
+agent task saves one final outcome after validation. Failures and cancellations
+also emit safe diagnostic events. If the provider fails after a successful file
+write, `agent_interrupted` records the error code and the task result preserves
+the written paths for workflow recovery.
 
 ### `usage.json`
 
@@ -403,14 +406,13 @@ project that points to another file inside the project is allowed.
 
 ## Download package
 
-When every feature has passed and Architect has approved the whole project, the orchestrator writes
+When every feature has passed verification, the orchestrator writes
 `artifacts/<runId>.zip` **before** marking the run completed, so a completed
 run has a fixed download. If the ZIP is missing, the download route returns
 `404 NOT_FOUND`; it does not package a later version of the current project.
 
 The ZIP contains the project files present when that run completed, at their
 project paths, plus
-`RUNNING.md` with instructions (open `index.html`, or serve the folder with
-`python3 -m http.server` if the browser blocks module scripts from disk; run
-`npm ci --ignore-scripts` when a lockfile is present, then `npm test` if a test script exists or `node --test` otherwise). If the project already has a `RUNNING.md`, the project's file is
-kept.
+`RUNNING.md` with instructions for serving the app locally, installing locked
+dependencies with `npm ci --ignore-scripts`, and running the Node tests one file
+per process. If the project already has a `RUNNING.md`, the project's file is kept.

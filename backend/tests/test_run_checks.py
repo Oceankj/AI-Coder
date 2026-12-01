@@ -16,10 +16,7 @@ from ai_coder.mcp.tools.execution import ExecutionTools
 from ai_coder.mcp.tools.scope import ToolScope
 from ai_coder.models import AgentRole, RunContext
 from ai_coder.storage.repository import FileStorage
-from ai_coder.workspaces.checks import (
-    TestRunner as Runner, TestRunnerError as RunnerError, _parse_tap_counts, run_checks as run_project_checks,
-    test_runner_for_project as select_runner,
-)
+from ai_coder.workspaces.checks import _parse_tap_counts, run_checks as run_project_checks
 from ai_coder.workspaces.permissions import PermissionDeniedError
 
 pytestmark = pytest.mark.skipif(shutil.which("node") is None, reason="Node.js is not installed")
@@ -72,7 +69,53 @@ def test_passing_tests_are_recorded(storage, context):
     assert (result["passed"], result["failed"], result["exitCode"], result["timedOut"]) == (2, 0, 0, False)
     [execution] = storage.list_check_executions(context)
     assert execution.outcome == "passed" and execution.passed == 2
-    assert "--test-isolation=none" in execution.command
+    assert execution.test_file is None
+    assert "one process per test file" in execution.command
+
+
+def test_suite_runs_top_level_await_tests_in_separate_processes(storage, context):
+    for path in ("[a].test.js", "nested/awaited.test.js"):
+        write(storage, context, path, TEST_HEADER + (
+            "await test('runs to completion', async () => {\n"
+            "  assert.equal(globalThis.fixtureValue, undefined);\n"
+            "  globalThis.fixtureValue = 'set';\n"
+            "});\n"
+        ))
+    scoped = asyncio.run(run_project_checks(storage, context, test_file="[a].test.js"))
+    suite = asyncio.run(run_project_checks(storage, context, timeout_seconds=5))
+    assert scoped.outcome == suite.outcome == "passed"
+    assert (scoped.passed, suite.passed) == (1, 2)
+    assert "[runChecks] [a].test.js" in suite.log
+    assert "[runChecks] nested/awaited.test.js" in suite.log
+
+
+def test_suite_fails_when_one_file_registers_no_passing_test(storage, context):
+    write(storage, context, "a.test.js", TEST_HEADER + "test('passes', () => {});")
+    write(storage, context, "b.test.js", "// no registered tests")
+    result = asyncio.run(run_project_checks(storage, context))
+    assert result.outcome == "failed"
+    assert (result.passed, result.failed, result.exit_code) == (1, 1, 1)
+    assert result.log.startswith("not ok - b.test.js:")
+
+
+def test_suite_shares_timeout_across_files(storage, context, monkeypatch):
+    for path in ("a.test.js", "b.test.js", "c.test.js"):
+        write(storage, context, path, "// tested via the runner stub")
+    clock = iter([0, 4])
+    monkeypatch.setattr("ai_coder.workspaces.checks.monotonic", lambda: next(clock))
+    calls = []
+
+    async def execute(_project, args, seconds):
+        calls.append((args[-1], seconds))
+        if args[-1] == "./a.test.js":
+            return 0, False, "# pass 1\n"
+        return None, True, ""
+
+    monkeypatch.setattr("ai_coder.workspaces.checks._run_command", execute)
+    result = asyncio.run(run_project_checks(storage, context, timeout_seconds=5))
+    assert calls == [("./a.test.js", 5), ("./b.test.js", 1)]
+    assert result.timed_out and result.passed == 1
+    assert result.log.startswith("not ok - b.test.js: Test execution timed out.")
 
 
 def test_failing_test_is_recorded_with_its_output(storage, context):
@@ -104,9 +147,13 @@ def test_runner_failure_before_tap_counts_is_recorded_as_failure(storage, contex
 
 
 @pytest.mark.parametrize("filename,owner", [("playlist.js", "implementation"), ("syntax.test.js", "test")])
-def test_parser_failure_identifies_the_file_owner(storage, context, filename, owner):
+@pytest.mark.parametrize("package_type", ["module", "typeless"])
+def test_parser_failure_identifies_the_file_owner(storage, context, filename, owner, package_type):
+    if package_type == "typeless":
+        write(storage, context, "package.json", "{}\n")
+        write(storage, context, "a-legacy.js", "return;\n")
     write(storage, context, "syntax.test.js", TEST_HEADER + "import { add } from './playlist.js';\ntest('add', () => assert.equal(add(1,2),3));")
-    write(storage, context, filename, "function unfinished( {\n")
+    write(storage, context, filename, TEST_HEADER + "for (const value of ['0', 0, '-2', -2) {}\n")
     result = asyncio.run(run_project_checks(storage, context, timeout_seconds=30))
     assert result.outcome == "failed"
     assert f"[runChecks] Syntax error in {owner} file: {filename}" in result.log
@@ -198,36 +245,24 @@ def test_parse_tap_counts():
     assert _parse_tap_counts("killed before the summary") == {"pass": 0, "fail": 0, "cancelled": 0}
 
 
-def test_package_test_script_selects_only_supported_runner(storage, context):
-    project = storage.project_dir(context)
-    assert select_runner(project) == Runner.NODE
-    (project / "package.json").write_text('{"scripts":{"test":"jest; echo unsafe"}}')
-    with pytest.raises(RunnerError, match="Unsupported package.json test script"):
-        select_runner(project)
-    (project / "package.json").write_text('{"scripts":{"test":"jest"}}')
-    with pytest.raises(RunnerError, match="not installed"):
-        select_runner(project)
-
-
-def test_jest_runner_records_its_own_summary_without_running_npm_script(storage, context, monkeypatch):
+def test_manifest_cannot_switch_the_runner(storage, context):
     project = storage.project_dir(context)
     (project / "package.json").write_text('{"scripts":{"test":"jest"}}')
-    cli = project / "node_modules" / "jest" / "bin" / "jest.js"
-    cli.parent.mkdir(parents=True)
-    cli.write_text(
-        "if (!process.argv.includes('--runInBand') || process.env.GEMINI_API_KEY) process.exit(2);\n"
-        "console.log('Test Suites: 1 passed, 1 total\\nTests: 1 passed, 1 total');\n"
-    )
-    write(storage, context, "sample.test.js", "// selected by the runner\n")
-    monkeypatch.setenv("GEMINI_API_KEY", "must-not-reach-test-runner")
-
+    write(storage, context, "sample.test.js", TEST_HEADER + 'test("fixed runner", () => assert.ok(true));')
     result = asyncio.run(run_project_checks(storage, context))
+    assert result.passed == 1
+    assert "node --permission" in result.command
 
-    assert result.outcome == "passed"
-    assert (result.passed, result.failed) == (1, 0)
-    assert "jest.js --runInBand" in result.command
-    assert "must-not-reach-test-runner" not in result.log
-    assert all(not file.path.startswith(".ai-coder-jest-") for file in storage.list_project_files(context))
+
+def test_generated_tests_cannot_rewrite_dependency_manifest(storage, context):
+    write(storage, context, "sample.test.js", TEST_HEADER + (
+        'import fs from "node:fs";\n'
+        'test("manifest is read-only", () => assert.throws('
+        '() => fs.writeFileSync("package.json", "{}"), {code: "ERR_ACCESS_DENIED"}));'
+    ))
+    assert asyncio.run(run_project_checks(storage, context)).passed == 1
+    assert (storage.project_dir(context) / "package.json").read_text() == '{"type": "module"}\n'
+
 
 def test_runner_returns_distinct_persisted_red_and_green_results(storage, context):
     write(storage, context, "feature.test.js", TEST_HEADER + (
@@ -242,3 +277,24 @@ def test_runner_returns_distinct_persisted_red_and_green_results(storage, contex
     assert red.outcome == "failed" and green.outcome == "passed"
     assert red.id != green.id
     assert storage.list_check_executions(context) == [red, green]
+
+
+def test_single_file_is_literal_and_requires_a_registered_test(storage, context):
+    path = "[a].test.js"
+    write(storage, context, "a.test.js", TEST_HEADER + 'test("other", () => {});')
+    write(storage, context, path, "// no registered tests")
+    result = asyncio.run(run_project_checks(storage, context, test_file=path))
+    assert result.test_file == path and result.passed == 0 and result.outcome == "failed"
+    for invalid in ("missing.test.js", "../a.test.js", "*.test.js", "playlist.js", ""):
+        with pytest.raises(ValueError, match="Unknown project test file"):
+            asyncio.run(run_project_checks(storage, context, test_file=invalid))
+
+
+def test_node_timeout_includes_wait_after_output_closes(storage, context, tmp_path, monkeypatch):
+    node = tmp_path / "node"
+    node.write_text("#!/bin/sh\nexec 1>&- 2>&-\nexec /bin/sleep 5\n")
+    node.chmod(0o755)
+    monkeypatch.setenv("PATH", str(tmp_path))
+    write(storage, context, "test.test.js", "// test")
+    result = asyncio.run(asyncio.wait_for(run_project_checks(storage, context, timeout_seconds=.1), 2))
+    assert result.timed_out and result.exit_code is None

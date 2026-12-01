@@ -14,7 +14,7 @@ test.beforeEach(() =>
   server.resetHandlers(
     ...createHandlers({
       fixtures: {
-        alpha: {
+        "Alpha 混音": {
           "docs/hello world.md": "# Hello",
           "index.html": "<h1>Alpha</h1>",
         },
@@ -63,7 +63,8 @@ test("file content, metadata, and downloaded archive agree", async () => {
     size: 7,
   });
   expect(files.find((item) => item.path === file.path)?.size).toBe(file.size);
-  const zip = await api.download(context);
+  const { blob: zip, filename } = await api.download(context);
+  expect(filename).toBe("Alpha 混音.zip");
   expect(zip.type).toBe("application/zip");
   const unpacked = unzipSync(new Uint8Array(await zip.arrayBuffer()));
   expect(strFromU8(unpacked[file.path])).toBe(file.content);

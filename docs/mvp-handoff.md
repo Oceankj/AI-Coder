@@ -49,7 +49,7 @@ Test execution: graph → shared check service
 - Provider interruptions preserve `continuation.resume_node`. A resumed step retains earlier graph progress but not its in-flight model conversation. It must inspect partially written files. Old continuations without a node retain the planning-based behavior; active runs interrupted by shutdown are marked failed.
 - Missing specified implementation modules go to Coder. Syntax attribution uses bounded `node --check` to distinguish broken application code from broken tests. Other failures still need diagnosis.
 - Environment repair repeats the affected Red/Green check. Host configuration/network failures pause instead of repeatedly rewriting the manifest.
-- Limits are per agent step: 10 model calls, 12 tool calls and 3 consecutive tool errors. The default shared repair budget is 3. There is no run-wide token-budget enforcement or automatic cross-model failover.
+- Limits are per agent step: 10 model calls, 12 tool calls and 3 consecutive tool errors. The default global repair budget is 6, with a cap of 4 per feature. There is no run-wide token-budget enforcement or automatic cross-model failover.
 - A run retains its selected provider. Model selection comes from the adapter configuration and can change for subsequent calls. The UI offers Groq GPT-OSS 120B/20B; backend configuration of another model does not add a UI option.
 
 ## Reproduce the existing verification

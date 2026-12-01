@@ -8,8 +8,8 @@ from fastapi import APIRouter, Request, Response
 from pydantic import BaseModel, ConfigDict, Field, SecretStr, field_validator, model_validator
 
 from ai_coder.config import GroqModel, Provider
-from ai_coder.agents.coordinator import coordinate
-from ai_coder.agents.runtime import AgentBudgetExceeded
+from ai_coder.agents.coordinator import Coordinator
+from ai_coder.agents.runtime import AgentBudgetExceeded, AgentRuntime
 from ai_coder.api.errors import ApiError, not_found
 from ai_coder.llm.errors import LLMError
 
@@ -96,6 +96,22 @@ async def chat(body: ChatInput, request: Request, response: Response):
     except AgentBudgetExceeded as error:
         request.state.chat_error_code = "AGENT_STEP_LIMIT"
         raise ApiError(503, "AGENT_STEP_LIMIT", str(error)) from None
+
+
+async def coordinate(app, body: ChatInput, request_id):
+    """Compose the chat role and translate its result into the HTTP contract."""
+    runtime = AgentRuntime(
+        gateway=app.llm, provider=body.provider, settings=app.settings, request_id=request_id,
+    )
+    coordinator = Coordinator(
+        runtime=runtime, runs=app.runs, workspace_id=body.workspaceId, run_id=body.runId,
+    )
+    response, action = await coordinator.respond([(m.role, m.content) for m in body.messages])
+    return {
+        **response.metadata,
+        "message": {"role": "assistant", "content": response.output},
+        **action,
+    }
 
 
 async def _reply_until_disconnected(body: ChatInput, request: Request):

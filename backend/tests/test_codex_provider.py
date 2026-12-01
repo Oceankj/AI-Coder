@@ -180,6 +180,7 @@ def test_codex_translates_role_tool_calls_and_usage(monkeypatch):
     schema, _ = turns[0]
     validator = Draft202012Validator(schema)
     assert validator.is_valid(reply)
+    assert not validator.is_valid(tool_reply(*([write] * 9)))
     assert not validator.is_valid(tool_reply({"name": "readFile", "arguments": {"path": "playlist.js"}}))
     assert not validator.is_valid(tool_reply({"name": "writeFile", "arguments": {"path": "playlist.js"}}))
 
@@ -242,14 +243,14 @@ def test_codex_rejects_internal_tool_use(tool):
     adapter = CodexAdapter(executable="codex", model="gpt-5.6-luna", timeout_seconds=10, transport=CodexTransport.EXEC)
     event = {"type": "item.completed", "item": {"type": tool}}
     with pytest.raises(LLMError, match="outside AI Coder"):
-        adapter._reply(0, event_stream({"content": "done", "tool_calls": []}, extra=event), b"", [], 12)
+        adapter._cli_output(0, event_stream({"content": "done", "tool_calls": []}, extra=event), b"")
 
 
 def test_codex_maps_the_account_limit_without_raw_output():
     """Map the CLI message to a resumable provider failure."""
     adapter = CodexAdapter(executable="codex", model="gpt-5.6-luna", timeout_seconds=10, transport=CodexTransport.EXEC)
     with pytest.raises(LLMError) as error:
-        adapter._reply(1, b"", b"usage limit reached; internal diagnostic", [], 12)
+        adapter._cli_output(1, b"", b"usage limit reached; internal diagnostic")
     assert error.value.code == "CODEX_RATE_LIMIT"
     assert "internal diagnostic" not in str(error.value)
 
@@ -260,10 +261,12 @@ def test_codex_chat_configuration_and_shared_gateway(monkeypatch, tmp_path):
     async def login_configured(self):
         return True
 
-    async def run(self, prompt, schema, tools):
+    async def run(self, prompt, schema):
         assert "You are the AI Coder Coordinator" in prompt
         assert "Current request" in prompt
-        return self._reply(0, event_stream({"content": "hello from Luna", "tool_calls": []}), b"", tools, 12)
+        return json.dumps({"content": "hello from Luna", "tool_calls": []}), {
+            "input_tokens": 100, "output_tokens": 10,
+        }
 
     monkeypatch.setattr(CodexAdapter, "login_configured", login_configured)
     monkeypatch.setattr(CodexAdapter, "_run", run)
@@ -288,3 +291,78 @@ def test_codex_chat_configuration_and_shared_gateway(monkeypatch, tmp_path):
     assert [row["event"] for row in rows] == ["started", "completed"]
     assert all(row["provider"] == "codex" and row["reasoningEffort"] == "low" for row in rows)
     assert rows[-1]["totalTokens"] == 110
+
+
+def test_codex_native_role_output_and_tool_use_share_the_gateway(settings, monkeypatch):
+    from langchain_core.tools import tool
+
+    from ai_coder.agents.runtime import AgentRuntime
+    from ai_coder.agents.planner import Plan
+    from ai_coder.config import Provider
+
+    app = create_app(Settings(
+        workspaces_root=settings.workspaces_root, llm_record_path=settings.llm_record_path,
+        codex_transport=CodexTransport.EXEC,
+    ))
+    gateway = app.state.llm
+    adapter = gateway._adapters[Provider.CODEX]
+    tool_turn = {"reply": {"tool_calls": [{"name": "readFile", "arguments": {"path": "old.test.js"}}]}}
+    final_turn = {"reply": {"content": {"spec": "Addition", "browserApp": False, "features": [{
+        "title": "Add", "criteria": ["Adds integers"],
+        "checks": {"testFiles": ["add.test.js"], "stylesheets": []},
+        "implementationFiles": ["add.cjs"], "relatedFiles": None, "publicInterface": None,
+    }]}}}
+    turns = script_process(adapter, monkeypatch, event_stream(tool_turn), event_stream(final_turn))
+
+    @tool("readFile")
+    def read_file(path: str) -> str:
+        """Read project file contents."""
+        assert path == "old.test.js"
+        return "Existing test."
+
+    runtime = AgentRuntime(gateway=gateway, provider=Provider.CODEX, settings=settings)
+    result = asyncio.run(runtime.execute("planner", "Plan", {}, schema=Plan, tools=[read_file]))
+
+    assert isinstance(result.output, Plan)
+    assert result.output.features[0].relatedFiles == []
+    assert len(turns) == 2
+    for (schema, _), reply in zip(turns, [tool_turn, final_turn], strict=True):
+        validator = Draft202012Validator(schema)
+        assert validator.is_valid(reply)
+        assert not validator.is_valid({"reply": {"content": json.dumps(final_turn["reply"]["content"])}})
+    assert turns[1][1]["conversation"][-1]["content"] == "Existing test."
+    archive = [json.loads(line)["response"]["content"]
+               for line in settings.llm_response_path.read_text().splitlines()]
+    assert [json.loads(text) for text in archive] == [tool_turn, final_turn]
+
+
+def test_codex_rejected_file_batch_response_is_saved_for_the_run(settings, monkeypatch):
+    from dataclasses import replace
+
+    from ai_coder.agents.runtime import AgentExecutionError
+    from ai_coder.config import Provider
+    from ai_coder.models import RunContext
+    from ai_coder.orchestration.tdd import TDDRun
+    from scripted_gemini import planned_feature
+
+    app = create_app(replace(settings, codex_transport=CodexTransport.EXEC))
+    storage, gateway = app.state.storage, app.state.llm
+    workspace = storage.create_workspace("Rejected batch")
+    run = storage.create_run(workspace.id, "Build two files", [], provider=Provider.CODEX)
+    context = RunContext(workspace.id, run.id)
+    runner = TDDRun(storage, gateway, settings, context)
+    reply = {"reply": {"content": {"files": [{"content": "export const archived = true;"}]}}}
+    script_process(gateway._adapters[Provider.CODEX], monkeypatch, event_stream(reply))
+
+    state = {"index": 0, "spec": "Build two files", "features": [
+        planned_feature(implementation=["app.js", "styles.css"]),
+    ]}
+    with pytest.raises(AgentExecutionError, match="FileContent"):
+        asyncio.run(runner.implement(state))
+
+    saved = json.loads(settings.llm_response_path.read_text())
+    assert saved["runId"] == run.id
+    assert saved["workspaceId"] == workspace.id
+    assert saved["role"] == "coder"
+    assert json.loads(saved["response"]["content"]) == reply
+    assert not (storage.project_dir(context) / "app.js").exists()

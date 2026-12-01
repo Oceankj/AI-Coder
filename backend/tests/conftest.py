@@ -1,11 +1,21 @@
 # Author: Ching Kao
 # Student ID: 85768427
 """Shared fixtures for API tests."""
+from unittest.mock import AsyncMock
+
 import pytest
 from fastapi.testclient import TestClient
 
 from ai_coder.config import Settings
 from ai_coder.main import create_app
+
+
+@pytest.fixture
+def browser_test_install(monkeypatch):
+    """Stub npm in graph tests that plan browser files."""
+    install = AsyncMock(return_value="Workspace npm dependencies installed.")
+    monkeypatch.setattr("ai_coder.orchestration.tdd.install_approved_packages", install)
+    return install
 
 
 @pytest.fixture

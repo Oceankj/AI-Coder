@@ -39,12 +39,59 @@ loaded automatically. Env files use python-dotenv syntax; they are not shell scr
 | `BACKEND_HOST` | `127.0.0.1` | Bind address |
 | `BACKEND_PORT` | `8000` | HTTP port |
 | `AI_CODER_CORS_ORIGINS` | Localhost/127.0.0.1 on port 5173 | Comma-separated permitted frontend origins |
+| `YOUTUBE_API_KEY` | Empty | Optional YouTube Data API v3 key for Planner's read-only `searchMusicVideos` tool |
+
+Set `YOUTUBE_API_KEY` in the backend's `.env.local` after enabling YouTube Data API v3 in Google Cloud.
+Planner can look up a small sample of public music videos while designing a project. The tool returns titles and YouTube links.
+The key stays in the backend. Generated apps and their tests have no runtime dependency on the tool.
 
 The [backend specification](../docs/backend-spec.md) documents the remaining
 `AI_CODER_*` settings. The backend never reads frontend or root env files.
 Supported backend env names are defined once in `config.EnvVar` (`StrEnum`);
 the settings loader and test environment cleanup both use that definition.
 When connecting a separately running frontend, explicitly permit its origin.
+
+### Spotify search, playlist import, and sync
+
+Create a Web API app in the [Spotify Developer Dashboard](https://developer.spotify.com/dashboard).
+Register the exact callback URL and set these values in `backend/.env.local`:
+
+```dotenv
+SPOTIFY_CLIENT_ID=your-app-client-id
+SPOTIFY_REDIRECT_URI=http://127.0.0.1:8000/spotify/callback
+```
+
+Use the actual backend port and a loopback IP for local development. Spotify's
+[Development Mode](https://developer.spotify.com/documentation/web-api/concepts/quota-modes)
+requires the app owner to have Premium and authorizes only the users allowed for the app.
+
+Open **Spotify** in the Canvas toolbar with the real backend enabled, or open
+`http://127.0.0.1:8000/spotify/` directly. Connect your account, search by song
+or artist, add tracks to a draft, and choose **Sync private playlist to Spotify**.
+Tracks are written in the order you added them. The result links to Spotify.
+
+The backend exposes `searchSpotifyTracks`, `listSpotifyPlaylists`,
+`listSpotifyPlaylistTracks`, and `createSpotifyPlaylist` through FastMCP in a
+user-scoped session. It grants the write tool only after a user confirms sync.
+Spotify results are rendered on the page and stay outside model context and
+generation records. The backend keeps authorization and the draft in memory
+until disconnect, expiration, or server restart. Disconnect clears the local
+session. To revoke the grant itself, remove the app under your Spotify account's
+app permissions. This panel assembles its draft from real Spotify search results.
+
+To use Spotify from the generated site, include Spotify in the workspace's
+generation request. The Planner and workers receive the browser contract.
+The backend-issued workspace preview exposes a discovery URL and can call
+Spotify search and page through the user's playlists and playlist tracks using
+the signed-in browser session. Reconnect Spotify to grant playlist-read
+permissions. Spotify currently restricts playlist items to playlists the user
+owns or collaborates on. An embedded preview asks
+Canvas to show a link when Spotify sign-in or playlist review is needed.
+The generated site can stage a draft, and the backend creates the playlist
+when the user confirms the reviewed tracks. Use the explicit loopback address
+for both Canvas and the local backend so the browser shares the sign-in session
+with the preview. A downloaded project needs the AI Coder preview to use this
+integration.
 
 After `pyproject.toml` changes, rerun `.venv/bin/python -m pip install -e ".[dev]"`.
 Startup deliberately does not install packages. A missing `.venv` produces setup
@@ -104,23 +151,78 @@ unchanged. General chat history is still owned by the browser.
 
 Groq tool calls use a lower temperature and retry once when Groq reports an invalid generated tool call. A short provider-supplied rate-limit delay is retried up to twice. Tester and Coder may write multiple files within their per-step budgets. A Green failure caused by missing implementation files returns to the Coder within the repair budget.
 
-The workspace's `package.json` test script selects a supported runner: `jest` uses the locally installed Jest CLI, while an absent script or `node --test` uses Node's built-in runner. The executor does not execute arbitrary npm scripts. Both commands run only `*.test.js` under Node's project-only permission boundary, with a minimal environment and a timeout. Unsupported scripts stop environment setup with an actionable error. The runner choice is passed to Tester before it authors tests and must remain stable through each feature's Red and Green checks.
+Generated projects use native HTML, CSS and JavaScript. Red and Green run planned
+`*.test.js` files with Node's built-in `node:test` runner and read-only filesystem
+permissions within the workspace. Package scripts do not select the runner.
+Convert existing Jest tests to `node:test` before relying on the new workflow.
+
+When Planner identifies a browser app without an existing root `index.html`,
+the workflow creates the missing `index.html`, `styles.css`, and `app.js`
+before test authoring. The default page loads `app.js` as an ES module.
+
+Planner lists CSS targets in `checks.stylesheets`. The backend installs pinned
+Stylelint as a fixed development dependency and checks CSS syntax in Red, Green,
+and regression. A generated stylesheet is checked before the backend publishes
+it. Invalid output leaves the current file in place and retries the rejected
+stylesheet within the run's repair budget. When a Node test fails, a mixed
+feature's implementation repair leaves stylesheet targets out. CSS-only
+features still receive a Coder turn because syntax
+alone does not verify the requested design. Computed-style assertions are no
+longer generated. Check results are recorded in `checks.json`.
+
+The workflow provisions a pinned `jsdom` development dependency for browser
+projects that also plan Node tests. Stylelint and jsdom installation is
+workspace-local and uses lifecycle scripts disabled.
+Browser code uses native APIs. If Tester or Coder requests a necessary
+extra package, or Node reports a missing extra npm import, the run pauses. Reply
+in workspace chat with `approve <package>@<version>` (for example,
+`approve csv-parse@6.1.0`) or `decline <package>`. The backend checks the actual
+user reply before installing. Installation is workspace-local with lifecycle
+scripts disabled. Approvals are kept in the workspace's `approved-packages.json`
+outside the generated project. The workflow packages the project after every feature passes verification.
 
 Each Coordinator or worker invocation is limited to 10 model calls and 12 tool calls. Three consecutive tool errors stop that step with a recorded blocker; a successful tool call resets only the consecutive-error count. These limits are in `agents/runtime.py` and apply even when calls succeed. Graph repairs remain bounded by `AI_CODER_MAX_REPAIRS`, and Node checks have their own process timeout. Rate limits and other model outages leave the run blocked with its continuation, so it can be retried after the provider recovers. Blocked reports use the recorded reason directly instead of another model call.
 
-The Tester may read `package.json` to inspect installed test dependencies but cannot read application source. During environment repair, the Coder's `writeFile` tool accepts only `package.json`; other Coder steps retain their normal implementation-file permissions.
+The Tester may read `package.json` to inspect installed test dependencies but cannot read application source. Coder writes application files. Dependency files and npm configuration are managed by the backend.
 
-Provider failures retain the interrupted graph node as well as its input in the run continuation. Retrying resumes that node, including after backend restart, without rerunning Planner or completed features. Requirement blockers still return to Planner for clarification. The Node runner recognizes absent implementation modules before asking an LLM to diagnose them. On parser failures it uses a bounded Node syntax check to identify whether the broken file belongs to Tester or Coder. Environment repairs repeat the affected Red/Green check; npm host/network errors pause instead of asking Coder to rewrite package.json. See the [workflow guide](../docs/coordinator-tdd.md) for checkpoint compatibility and limits.
+Provider failures retain the interrupted step as well as its input in the run continuation. Retrying resumes that node, including after backend restart, without rerunning Planner or completed features. Requirement blockers still return to Planner for clarification. The Node runner recognizes absent implementation modules before asking an LLM to diagnose them. On parser failures it uses a bounded Node syntax check to identify whether the broken file belongs to Tester or Coder. Package approval resumes the affected step. npm installation errors pause with a diagnostic. See the [workflow guide](../docs/coordinator-tdd.md) for checkpoint compatibility and limits.
 
 Chat supplies its own system instruction. Agent calls use the same method with
 `context=RunContext(...)` and `role=AgentRole.PLANNER` (or Coder/Tester). The
-gateway records the run and role for those calls. The workflow stores run events and usage separately.
+gateway records the run and role for those calls. Application startup wires run
+storage into the gateway once; it automatically adds each successful call's
+normalized usage directly to that run's `usage.json` through `FileStorage.add_usage`. Direct gateway
+calls are included, and callers do not supply a recorder for usage accounting.
+Chat calls without context do not change run totals. Failures, timeouts and
+cancellations remain in gateway diagnostics but do not add unreported usage or
+successful calls to run totals. Run storage is required for scoped gateway calls.
+Roles are created on demand, for example `Tester(runtime).write_cases(task)`.
+Each role supplies a stable system prompt. Worker methods set task-specific
+instructions, available tools and output format for each invocation.
+`agents/runtime.py` executes one bounded invocation; `agents/gateway_model.py`
+adapts LangChain to the shared gateway; `agents/tools.py` adapts scoped MCP tools.
+For scoped tasks, runtime publishes the assignment when it starts and submits one
+result after output validation or execution failure. Cancellation and interruption
+have their own diagnostic events. `TaskRecord` optionally enriches assignments.
+The file tool emits a notification on a successful write for the project viewer. Workflow saves tests and run transitions through the existing
+`FileStorage` operations that also append the corresponding events. Gateway owns when normalized run
+usage is recorded; the LangChain model wrapper does not record it again.
+Recording metadata is passed separately in `TaskRecord`; runtime does not infer
+it from model input. Workflow prepares planned file context, writes validated file responses and resumes pending file work after an interruption.
+Chat uses that same runtime without a run context or storage. `api/chat.py`
+composes `Coordinator` with the selected provider, request ID and `RunService`;
+`agents/coordinator.py` owns only chat behavior and tools. A chat-selected run
+scopes commands but does not receive the chat's usage. Outcome summaries live
+in `TDDRun.summarize_completion`, alongside run completion.
+See the [code reading guide](../docs/langgraph-code-guide.md).
+
 LangChain handles tool calls. Workspace chat can start a run, read progress or resume a blocked run after clarification. LangGraph schedules Planner, Tester, Coder and the deterministic Node runner. Each agent request contributes its normalized usage to the run total. The Coordinator records a final report. See the [workflow and verification commands](../docs/coordinator-tdd.md).
 
 A Codex call can request one correction after a malformed or empty reply.
 The Coder task includes a bounded list of project paths and selected source
-and test files alongside the recorded failure. The Coder can request additional
-files and submit multiple related writes through its normal tools.
+and test files alongside the recorded failure. The Coder can use `readFile`
+for additional context. It returns `FileContent` for a single target or `FileBatch`
+for coordinated targets. The workflow writes validated content to the planned paths.
 Chat history comes from the client. Missing provider token usage remains null in call records.
 
 The [chat API contract](../docs/interfaces.md#text-chat) documents payloads.
@@ -173,6 +275,31 @@ small JSONL writer (`storage/records.py`) and are ignored by Git.
 ```bash
 tail -n 10 records/llm.jsonl
 ```
+
+### Model responses for debugging
+
+Chat and workflow model responses are saved locally in
+`backend/records/llm-responses.jsonl`. Changing `LLM_RECORD_PATH` also moves this
+file next to the metadata log, with `-responses.jsonl` appended to its stem.
+Join the files by `callId`. Each response includes its attempt number and the
+available request, workspace, run, and role identifiers.
+
+The gateway captures assistant text and tool requests before structured-output
+validation, including Codex retries and Groq rejected generations when Groq
+supplies them. Calls that fail without model output are diagnosed through the
+metadata log. The response file omits outgoing prompts, request headers,
+provider error messages, and reasoning traces, and redacts the configured key
+if it appears in model output. Model output can still contain
+private text or generated project code, so keep this file local. It is created
+with owner-only permissions, ignored by Git under the default records directory,
+and omitted from the Call records HTTP endpoint. Recording starts after a
+backend restart. Earlier responses cannot be backfilled.
+
+```bash
+jq -c 'select(.runId == "<run-id>" and .role == "coder")' records/llm-responses.jsonl
+```
+
+### Interpreting call records
 
 Large `providerMs` indicates waiting within the provider call; a large difference
 between `adapterMs` and `providerMs` suggests client setup/cleanup overhead.

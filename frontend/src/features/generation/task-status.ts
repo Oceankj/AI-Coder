@@ -99,7 +99,8 @@ export function watchTask(
         latestRun,
         handoffs,
         projectFilesChanged: result.events.some(
-          (event) => event.type === "tool_result" && event.message.endsWith("→ writeFile: completed"),
+          (event) => event.type === "starter_created" ||
+            (event.type === "tool_result" && event.message.endsWith("→ writeFile: completed")),
         ),
       });
     },

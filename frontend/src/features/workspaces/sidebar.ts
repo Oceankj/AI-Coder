@@ -9,6 +9,7 @@ export function createWorkspaceSidebar(
   root: HTMLElement,
   select: (workspace: CanvasWorkspace) => void,
   openFile: (file: WorkspaceFile, workspace: CanvasWorkspace) => void,
+  remove: (workspace: CanvasWorkspace) => void,
   retry: () => void,
   announce: (message: string) => void,
 ) {
@@ -91,7 +92,11 @@ export function createWorkspaceSidebar(
         }
         setExpanded();
       };
-      row.append(toggle, choose, indicator);
+      const removeButton = button(`Remove ${workspace.name}`, "trash");
+      removeButton.classList.add("workspace-remove");
+      removeButton.dataset.focusKey = `remove-${workspace.id}`;
+      removeButton.onclick = () => remove(workspace);
+      row.append(toggle, choose, indicator, removeButton);
       section.append(row);
       if (workspace.runStatus === "completed" && workspace.runId) {
         const runId = workspace.runId;
@@ -99,11 +104,11 @@ export function createWorkspaceSidebar(
         download.onclick = async () => {
           download.disabled = true;
           try {
-            const archive = await api.download({ workspaceId: workspace.id, runId });
-            const url = URL.createObjectURL(archive);
+            const { blob, filename } = await api.download({ workspaceId: workspace.id, runId });
+            const url = URL.createObjectURL(blob);
             const link = document.createElement("a");
             link.href = url;
-            link.download = `${runId}.zip`;
+            link.download = filename ?? `${workspace.name}.zip`;
             document.body.append(link);
             link.click();
             link.remove();

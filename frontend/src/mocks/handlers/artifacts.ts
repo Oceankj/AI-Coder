@@ -68,22 +68,24 @@ export function createArtifactHandlers({ store, baseUrl, latencyMs }: HandlerOpt
     http.get(
       `${baseUrl}/workspaces/:workspaceId/runs/:runId/download`,
       ({ params }) => {
+        const workspace = store.get(String(params.workspaceId));
         const run = findRun(store, params.workspaceId, params.runId);
-        if (!run) return notFound();
+        if (!workspace || !run) return notFound();
         if (run.detail.status !== "completed")
           return apiError(409, "NOT_READY", "Run is not complete yet.");
         const archive = zipSync(
           Object.fromEntries(
-            Object.entries(store.get(String(params.workspaceId))!.files).map(([path, content]) => [
+            Object.entries(workspace.files).map(([path, content]) => [
               path,
               strToU8(content),
             ]),
           ),
         );
+        const name = workspace.detail.name.replace(/[\u0000-\u001f\u007f<>:"/\\|?*]+/g, "_").replace(/^[ .]+|[ .]+$/g, "");
         return new HttpResponse(new Uint8Array(archive).buffer, {
           headers: {
             "Content-Type": "application/zip",
-            "Content-Disposition": `attachment; filename="${run.detail.id}.zip"`,
+            "Content-Disposition": `attachment; filename*=UTF-8''${encodeURIComponent(name || "workspace")}.zip`,
           },
         });
       },

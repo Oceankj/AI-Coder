@@ -35,10 +35,12 @@ export function createApiClient(baseUrl = "/api") {
   const workspacePath = (id: string) => `/workspaces/${encodeURIComponent(id)}`;
   const runPath = (context: RunContext) =>
     `${workspacePath(context.workspaceId)}/runs/${encodeURIComponent(context.runId)}`;
-  async function request(path: string, signal?: AbortSignal, body?: unknown) {
+  async function request(path: string, {
+    signal, body, method = body === undefined ? "GET" : "POST",
+  }: { signal?: AbortSignal; body?: unknown; method?: "DELETE" | "GET" | "POST" } = {}) {
     const response = await fetch(`${base}${path}`, {
       signal,
-      method: body === undefined ? "GET" : "POST",
+      method,
       headers:
         body === undefined
           ? { Accept: "application/json" }
@@ -62,7 +64,7 @@ export function createApiClient(baseUrl = "/api") {
     signal?: AbortSignal,
     body?: unknown,
   ): Promise<T> {
-    const response = await request(path, signal, body);
+    const response = await request(path, { signal, body });
     if (!response.headers.get("content-type")?.includes("application/json"))
       throw new ApiError(
         response.status,
@@ -82,6 +84,9 @@ export function createApiClient(baseUrl = "/api") {
       json<WorkspaceSummary[]>("/workspaces", signal),
     createWorkspace: (name: string, signal?: AbortSignal) =>
       json<WorkspaceSummary>("/workspaces", signal, { name }),
+    removeWorkspace: async (id: string) => {
+      await request(workspacePath(id), { method: "DELETE" });
+    },
     getWorkspace: (id: string, signal?: AbortSignal) =>
       json<WorkspaceDetail>(workspacePath(id), signal),
     listRuns: (id: string, signal?: AbortSignal) =>
@@ -102,8 +107,15 @@ export function createApiClient(baseUrl = "/api") {
         `${workspacePath(workspaceId)}/file?${new URLSearchParams({ path })}`,
         signal,
       ),
-    download: async (context: RunContext, signal?: AbortSignal) =>
-      (await request(`${runPath(context)}/download`, signal)).blob(),
+    download: async (context: RunContext, signal?: AbortSignal) => {
+      const response = await request(`${runPath(context)}/download`, { signal });
+      const disposition = response.headers.get("Content-Disposition") ?? "";
+      const encodedName = /;\s*filename\*=utf-8''([^;]+)/i.exec(disposition)?.[1];
+      const filename = encodedName
+        ? decodeURIComponent(encodedName)
+        : /;\s*filename="([^"]+)"/i.exec(disposition)?.[1];
+      return { blob: await response.blob(), filename };
+    },
   };
 }
 export const api = createApiClient(

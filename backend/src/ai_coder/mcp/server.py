@@ -15,12 +15,12 @@ mcp/tools/; this module only exposes them over MCP.
 
 Each role sees only the tools it may use:
 
-| Tool         | Planner | Architect | Coder | Tester |
-| ------------ | ------- | --------- | ----- | ------ |
-| listFiles    | yes     | yes       | yes   | yes    |
-| readFile     | yes     | yes       | yes   | yes    |
-| writeFile    |         |           | yes   | yes    |
-| runChecks    |         |           |       | yes    |
+| Tool         | Planner | Coder | Tester |
+| ------------ | ------- | ----- | ------ |
+| listFiles    | yes     | yes   | yes    |
+| readFile     | yes     | yes   | yes    |
+| writeFile    |         | yes   | yes    |
+| runChecks    |         |       | yes    |
 
 Hiding tools a role cannot use keeps the model from trying them, and saves
 tokens: the agent sends every tool's description to the LLM on every call.
@@ -48,7 +48,6 @@ from ai_coder.storage.repository import FileStorage
 
 ROLE_TOOLS: dict[AgentRole, tuple[str, ...]] = {
     AgentRole.PLANNER: ("listFiles", "readFile"),
-    AgentRole.ARCHITECT: ("listFiles", "readFile"),
     AgentRole.CODER: ("listFiles", "readFile", "writeFile"),
     AgentRole.TESTER: ("listFiles", "readFile", "writeFile", "runChecks"),
 }
@@ -93,10 +92,9 @@ def create_mcp_server(scope: ToolScope, check_timeout_seconds: float = DEFAULT_T
         """Create a project file, or replace its whole content. Missing folders are created."""
         return files.write_file(path, content)
 
-    async def run_checks() -> dict[str, Any]:
-        """Run every *.test.js test with the supported Node or Jest runner and return:
-        outcome, passed and failed counts, exit code, and the end of the log."""
-        return await execution.run_checks()
+    async def run_checks(path: ProjectPath | None = None) -> dict[str, Any]:
+        """Run one project-relative test file, or omit path to run the full Node suite."""
+        return await execution.run_checks(path)
 
     available = {
         "listFiles": list_files,
@@ -112,7 +110,7 @@ def create_mcp_server(scope: ToolScope, check_timeout_seconds: float = DEFAULT_T
         ),
         log_level="WARNING",  # logs go to stderr; keep them to problems only
     )
-    for name in ROLE_TOOLS[scope.role]:
+    for name in ROLE_TOOLS.get(scope.role, ()):
         server.add_tool(available[name], name=name)
     return server
 
@@ -123,7 +121,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--workspaces-root", type=Path, required=True, help="Same root the backend uses.")
     parser.add_argument("--workspace-id", required=True)
     parser.add_argument("--run-id", required=True)
-    parser.add_argument("--role", required=True, choices=[role.value for role in AgentRole])
+    parser.add_argument("--role", required=True, choices=[role.value for role in ROLE_TOOLS])
     parser.add_argument("--check-timeout", type=float, default=DEFAULT_TIMEOUT_SECONDS,
                         help="Seconds runChecks lets the tests run.")
     return parser.parse_args(argv)

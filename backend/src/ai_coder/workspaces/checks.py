@@ -2,22 +2,20 @@
 # Student ID: 20645816
 # Author: Ching Kao
 # Student ID: 85768427
-"""Run only supported project test runners inside Node's project permission boundary.
-
-No package script is executed as a shell command. A package.json test script of
-"jest" selects a fixed Jest CLI command; absent or "node --test" selects the
-fixed Node command. Both run only *.test.js files with a minimal environment
-and a timeout, and their actual results are recorded in checks.json.
-"""
+"""Run the fixed Node test command with workspace-local permissions."""
 from __future__ import annotations
 
 import asyncio
 import json
 import os
 import re
+import shlex
+from collections.abc import Collection, Sequence
 from datetime import datetime, timezone
-from enum import StrEnum
 from pathlib import Path
+from tempfile import TemporaryFile
+from time import monotonic
+from typing import BinaryIO
 
 from ai_coder.storage.repository import FileStorage
 from ai_coder.models import CheckExecution, RunContext, format_timestamp
@@ -29,117 +27,238 @@ DEFAULT_TIMEOUT_SECONDS = 60.0
 # endless print loop must not fill memory.
 MAX_OUTPUT_CHARS = 20_000
 
-# What checks.json records as the command (the project path is left out).
-NODE_COMMAND_LABEL = (
-    "node --permission --allow-fs-read=<project> --allow-fs-write=<project> "
-    f'--test --test-isolation=none --test-reporter=tap "**/*{TEST_FILE_SUFFIX}"'
-)
-JEST_CACHE_DIR = ".ai-coder-jest-cache"
-JEST_TEMP_DIR = ".ai-coder-jest-tmp"
-JEST_COMMAND_LABEL = (
-    "node --permission --allow-fs-read=<project> --allow-fs-write=<project> "
-    f'node_modules/jest/bin/jest.js --runInBand --no-cache --no-color '
-    f'--cacheDirectory=<project>/{JEST_CACHE_DIR} --testMatch="**/*{TEST_FILE_SUFFIX}"'
-)
+TEST_FILE_ARGS = ["--test-reporter=tap"]
 
 
-class TestRunner(StrEnum):
-    NODE = "node:test"
-    JEST = "jest"
+IMPORT_SCOPE_CHECK = "Static test import check"
+SYNTAX_FAILURE = re.compile(r"^\[runChecks\] Syntax error in (test|implementation) file: ([^\n]+)")
+_STATIC_IMPORTS_JS = r"""
+const { SourceTextModule } = require('node:vm');
+function staticImports(source) {
+    try {
+        const module = new SourceTextModule(source);
+        return module.moduleRequests?.map(request => request.specifier) ?? module.dependencySpecifiers;
+    } catch (error) {
+        if (error instanceof SyntaxError) return [];
+        throw error;
+    }
+}
+"""
+_FIND_UNAVAILABLE_IMPORT = _STATIC_IMPORTS_JS + r"""
+const { readFileSync } = require('node:fs');
+const { fileURLToPath, pathToFileURL } = require('node:url');
+const [testFile, unavailableFiles] = process.argv.slice(1);
+const unavailable = new Set(JSON.parse(unavailableFiles));
+for (const specifier of staticImports(readFileSync(testFile, 'utf8'))) {
+    if (!/^(?:\.\.?\/|\/|file:)/.test(specifier)) continue;
+    let path;
+    try {
+        path = fileURLToPath(new URL(specifier, pathToFileURL(testFile)));
+    } catch {
+        continue;
+    }
+    if (unavailable.has(path)) {
+        console.log(JSON.stringify(path));
+        break;
+    }
+}
+"""
 
 
-class TestRunnerError(ValueError):
-    """The project declares a runner this executor cannot safely run."""
+async def static_module_references(project: Path, sources: dict[str, str]) -> dict[str, list[str]]:
+    """Parse local ESM imports and re-exports in one process without executing modules."""
+    if not sources:
+        return {}
+    script = _STATIC_IMPORTS_JS + """
+const { readFileSync } = require('node:fs');
+const sources = JSON.parse(readFileSync(0, 'utf8'));
+for (const [path, source] of Object.entries(sources)) {
+    const local = staticImports(source).filter(ref => ref.startsWith('./') || ref.startsWith('../'));
+    if (local.length) console.log(JSON.stringify([path, local]));
+}
+"""
+    with TemporaryFile() as source:
+        source.write(json.dumps(sources).encode())
+        source.seek(0)
+        code, _, output = await _run_command(
+            project, ["--experimental-vm-modules", "--no-warnings", "--eval", script],
+            timeout_seconds=10, stdin=source, output_limit=200_000,
+        )
+    if code != 0:
+        return {}
+    references = {}
+    for line in output.splitlines():
+        try:
+            path, imports = json.loads(line)
+            references[path] = imports
+        except (TypeError, ValueError):
+            continue  # The output bound may have cut the first line.
+    return references
 
 
-def test_runner_for_project(project: Path) -> TestRunner:
-    manifest_path = project / "package.json"
-    if not manifest_path.exists():
-        return TestRunner.NODE
-    if manifest_path.is_symlink():
-        raise TestRunnerError("package.json must not be a symlink.")
-    try:
-        manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
-    except (OSError, UnicodeError, json.JSONDecodeError) as error:
-        raise TestRunnerError("package.json is not readable JSON.") from error
-    if not isinstance(manifest, dict) or not isinstance(manifest.get("scripts", {}), dict):
-        raise TestRunnerError("package.json scripts must be an object.")
-    script = manifest.get("scripts", {}).get("test")
-    if script is None or script == "node --test":
-        return TestRunner.NODE
-    if script != "jest":
-        raise TestRunnerError("Unsupported package.json test script. Use 'jest' or 'node --test'.")
-    cli = project / "node_modules" / "jest" / "bin" / "jest.js"
-    if not cli.is_file() or not cli.resolve().is_relative_to(project.resolve()):
-        raise TestRunnerError("Jest is selected but not installed in this workspace; declare and install jest.")
-    return TestRunner.JEST
+async def _unavailable_test_import(project: Path, test_file: str, unavailable: Collection[str]) -> str | None:
+    """Parse static ESM imports without linking or executing workspace code."""
+    targets = {str(project / path): path for path in unavailable}
+    code, _, output = await _run_command(project, [
+        "--experimental-vm-modules", "--no-warnings", "--eval", _FIND_UNAVAILABLE_IMPORT,
+        "--", test_file, json.dumps(list(targets)),
+    ], timeout_seconds=10)
+    if code == 0 and output:
+        return targets[json.loads(output)]
+    return None
 
 
 async def run_checks(
     storage: FileStorage,
     context: RunContext,
     *,
+    test_file: str | None = None,
+    implementation_files: Sequence[str] = (),
+    unavailable_imports: Collection[str] = (),
     timeout_seconds: float = DEFAULT_TIMEOUT_SECONDS,
 ) -> CheckExecution:
-    """Execute the suite for this run and return the persisted execution."""
-    if not any(is_test_file(file.path) for file in storage.list_project_files(context)):
+    """Run one existing workspace test file, or the project suite when omitted."""
+    files = storage.list_project_files(context)
+    test_paths = {file.path for file in files if is_test_file(file.path)}
+    if test_file is not None and test_file not in test_paths:
+        raise ValueError(f"Unknown project test file: {test_file}")
+    if not test_paths:
         raise ValueError(f"No test files (*{TEST_FILE_SUFFIX}) exist yet.")
     project = storage.project_dir(context).resolve()
-    runner = test_runner_for_project(project)
     started_at = _now()
-    exit_code, timed_out, output = await _run_command(project, runner, timeout_seconds)
-    if exit_code not in (0, None) and "SyntaxError" in output:
-        diagnostic = await _syntax_diagnostic(project, storage.list_project_files(context))
-        if diagnostic:
-            output = diagnostic + "\n" + output[-(MAX_OUTPUT_CHARS - len(diagnostic) - 1):]
-    counts = _parse_jest_counts(output) if runner == TestRunner.JEST else _parse_tap_counts(output)
-    if exit_code not in (0, None) and counts["pass"] == counts["fail"] == 0:
-        # A suite can fail during setup before any test is counted by Node or Jest.
-        counts["fail"] = 1
+    if test_file and unavailable_imports:
+        target = await _unavailable_test_import(project, test_file, unavailable_imports)
+        if target:
+            return storage.append_check_execution(
+                context, command=IMPORT_SCOPE_CHECK, test_file=test_file,
+                exit_code=0, timed_out=False, passed=0, failed=0, started_at=started_at,
+                log=f"{test_file} imports {target}, which is assigned to a later feature. "
+                    "Keep this test focused on the current feature and its available dependencies.",
+            )
+    paths = sorted(test_paths) if test_file is None else [test_file]
+    deadline = monotonic() + timeout_seconds
+    remaining = timeout_seconds
+    log = OutputTail(MAX_OUTPUT_CHARS)
+    first_failure = ""
+    passed = failed = 0
+    exit_code, timed_out = 0, False
+    for path in paths:
+        if remaining <= 0:
+            exit_code, timed_out = None, True
+            first_failure = f"not ok - {path}: Suite timed out before this file ran."
+            break
+        code, timed_out, output = await _run_command(project, [*TEST_FILE_ARGS, f"./{path}"], remaining)
+        if code not in (0, None) and "SyntaxError" in output:
+            candidates = {path, *implementation_files}
+            sources = [
+                file for file in files if file.path in candidates
+                or str(project / file.path) in output or (project / file.path).as_uri() in output
+            ]
+            lint_budget = 10 if test_file is not None else min(10, deadline - monotonic())
+            if lint_budget > 0:
+                diagnostic = await _syntax_diagnostic(project, sources, output, lint_budget)
+                if diagnostic:
+                    output = diagnostic + "\n" + output[-(MAX_OUTPUT_CHARS - len(diagnostic) - 1):]
+        counts = _parse_tap_counts(output)
+        file_passed = counts["pass"]
+        file_failed = counts["fail"] + counts["cancelled"]
+        if code not in (0, None) and file_passed == file_failed == 0:
+            file_failed = 1
+        if test_file is None and code == 0 and file_passed == file_failed == 0:
+            code, file_failed = 1, 1
+            output += f"\n[runChecks] No test passed in {path}."
+        passed += file_passed
+        failed += file_failed
+        if test_file is None:
+            log.add(f"\n[runChecks] {path}\n")
+            if timed_out or (not first_failure and (code != 0 or file_failed)):
+                first_failure = _suite_file_failure(path, code, timed_out, output)
+        log.add(output)
+        if code is None:
+            exit_code = None
+            break
+        exit_code = exit_code or code
+        remaining = deadline - monotonic()
+
+    args = [*TEST_FILE_ARGS, f"./{test_file or '<test-file>'}"]
+    command = "node --permission --allow-fs-read=<project> " + shlex.join(args)
+    if test_file is None:
+        command += " (one process per test file)"
+    output = log.text()
+    if first_failure:
+        output = first_failure + "\n" + output[-(MAX_OUTPUT_CHARS - len(first_failure) - 1):]
     return storage.append_check_execution(
         context,
-        command=JEST_COMMAND_LABEL if runner == TestRunner.JEST else NODE_COMMAND_LABEL,
+        command=command,
+        test_file=test_file,
         exit_code=exit_code,
         timed_out=timed_out,
-        passed=counts["pass"],
-        failed=counts["fail"] + counts["cancelled"],
+        passed=passed,
+        failed=failed,
         log=output,
         started_at=started_at,
         finished_at=_now(),
     )
 
 
-async def _syntax_diagnostic(project: Path, files) -> str:
+def _suite_file_failure(path: str, code: int | None, timed_out: bool, output: str) -> str:
+    if timed_out:
+        reason = "Test execution timed out."
+    elif code is None:
+        reason = output.strip()
+    elif diagnostic := SYNTAX_FAILURE.match(output):
+        reason = diagnostic[0]
+    else:
+        reason = next((line for line in output.splitlines() if line.startswith("not ok ")), "")
+        reason = reason or next((line for line in reversed(output.splitlines()) if line.strip()), "Node test failed.")
+    return f"not ok - {path}: {reason}"[:500]
+
+
+async def _syntax_diagnostic(project: Path, files, runner_log: str, timeout_seconds: float) -> str:
     """Attribute parser failures to tests or implementation without executing code."""
     try:
-        async with asyncio.timeout(10):
+        async with asyncio.timeout(timeout_seconds):
             for file in files:
                 path = project / file.path
                 if path.suffix not in {".js", ".cjs", ".mjs"} or path.is_symlink():
                     continue
-                process = await asyncio.create_subprocess_exec(
-                    "node", "--permission", f"--allow-fs-read={project}", "--check", str(path),
-                    cwd=project, env={"PATH": os.environ.get("PATH", "")},
-                    stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.STDOUT,
-                )
-                try:
-                    tail = OutputTail(2000)
-                    await tail.collect(process.stdout)
-                    code = await process.wait()
-                    if code and "SyntaxError" in tail.text():
-                        owner = "test" if is_test_file(file.path) else "implementation"
-                        return f"[runChecks] Syntax error in {owner} file: {file.path}\n{tail.text()}"
-                finally:
-                    if process.returncode is None:
-                        process.kill()
-                        await process.wait()
+                code, output = await _check_javascript(project, path, runner_log)
+                if code and "SyntaxError" in output:
+                    owner = "test" if is_test_file(file.path) else "implementation"
+                    return f"[runChecks] Syntax error in {owner} file: {file.path}\n{output[-2000:]}"
     except (TimeoutError, OSError):
         pass  # Preserve the original runner failure if attribution is unavailable.
     return ""
 
 
-async def _run_command(project: Path, runner: TestRunner, timeout_seconds: float) -> tuple[int | None, bool, str]:
-    """Run a fixed Node or Jest command in `project`.
+async def _check_javascript(project: Path, path: Path, runner_log: str) -> tuple[int | None, str]:
+    # Node can load typeless .js as ESM even when its file-based --check misses
+    # a syntax error. The scoped runner prints the module's source location.
+    reported_module = path.suffix == ".js" and re.search(
+        rf"^(?:# )?{re.escape(path.as_uri())}:\d+\b", runner_log, re.MULTILINE,
+    )
+    if not reported_module:
+        code, _, output = await _run_command(project, ["--check", str(path)], 10)
+        if code != 0 or path.suffix != ".js" or "compileSourceTextModule" not in runner_log:
+            return code, output
+
+    with path.open("rb") as source:
+        code, _, output = await _run_command(project, ["--input-type=module", "--check"], 10, stdin=source)
+        if code and not reported_module:
+            # Some loader diagnostics give a compiler frame without the source.
+            # Exclude valid CommonJS files before attributing the ESM error.
+            source.seek(0)
+            cjs, _, _ = await _run_command(project, ["--input-type=commonjs", "--check"], 10, stdin=source)
+            if cjs in (0, None):
+                return cjs, ""
+    return code, output
+
+
+async def _run_command(
+    project: Path, args: list[str], timeout_seconds: float, *, stdin: BinaryIO | None = None,
+    output_limit: int = MAX_OUTPUT_CHARS,
+) -> tuple[int | None, bool, str]:
+    """Run the fixed Node command in `project`.
 
     Returns (exit code, timed out, output tail). The exit code is None when
     the timeout killed the process.
@@ -148,40 +267,27 @@ async def _run_command(project: Path, runner: TestRunner, timeout_seconds: float
         "node",
         "--permission",
         f"--allow-fs-read={project}",
-        f"--allow-fs-write={project}",
     ]
     environment = {"PATH": os.environ.get("PATH", "")}
-    if runner == TestRunner.JEST:
-        for name in (JEST_CACHE_DIR, JEST_TEMP_DIR):
-            directory = project / name
-            if directory.is_symlink() or (directory.exists() and not directory.is_dir()):
-                raise TestRunnerError(f"Jest temporary directory {name} must be a real directory.")
-            directory.mkdir(exist_ok=True)
-        environment["TMPDIR"] = str(project / JEST_TEMP_DIR)
-        command.extend([
-            str(project / "node_modules" / "jest" / "bin" / "jest.js"),
-            "--runInBand", "--no-cache", "--no-color",
-            f"--cacheDirectory={project / JEST_CACHE_DIR}",
-            f"--testMatch=**/*{TEST_FILE_SUFFIX}",
-        ])
-    else:
-        command.extend(["--test", "--test-isolation=none", "--test-reporter=tap", f"**/*{TEST_FILE_SUFFIX}"])
+    command.extend(args)
     try:
         process = await asyncio.create_subprocess_exec(
             *command,
             cwd=project,
             env=environment,
+            stdin=stdin,
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.STDOUT,  # one combined log
         )
     except FileNotFoundError:
         return None, False, "Node.js ('node') was not found on PATH. Install Node.js 22.13 or later."
 
-    tail = OutputTail(MAX_OUTPUT_CHARS)
+    tail = OutputTail(output_limit)
     timed_out = False
     try:
-        await asyncio.wait_for(tail.collect(process.stdout), timeout_seconds)
-        exit_code = await process.wait()
+        async with asyncio.timeout(timeout_seconds):
+            await tail.collect(process.stdout)
+            exit_code = await process.wait()
     except asyncio.TimeoutError:
         timed_out = True
         exit_code = None
@@ -229,17 +335,6 @@ def _parse_tap_counts(output: str) -> dict[str, int]:
     for name, value in _SUMMARY_LINE.findall(output):
         counts[name] = int(value)  # the last summary wins
     return counts
-
-
-def _parse_jest_counts(output: str) -> dict[str, int]:
-    """Read Jest's final Tests summary, including suites that fail before assertions."""
-    summary = next((line for line in reversed(output.splitlines()) if line.startswith("Tests:")), "")
-    passed = re.search(r"(\d+) passed", summary)
-    failed = re.search(r"(\d+) failed", summary)
-    if summary:
-        return {"pass": int(passed.group(1)) if passed else 0,
-                "fail": int(failed.group(1)) if failed else 0, "cancelled": 0}
-    return {"pass": 0, "fail": 1 if "Test Suites:" in output else 0, "cancelled": 0}
 
 
 def _now() -> str:

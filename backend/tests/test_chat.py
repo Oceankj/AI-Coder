@@ -59,7 +59,7 @@ def test_key_stays_in_app_memory_not_responses_or_disk(client, settings):
         assert restarted.get("/api/chat/config").json()["configured"] is False
 
 
-def test_chat_converts_history_and_reports_provider_total_including_thinking(client, monkeypatch):
+def test_chat_converts_history_and_reports_provider_total_including_thinking(client, monkeypatch, settings):
     generate = fake_google(monkeypatch, types.GenerateContentResponse(
         candidates=[types.Candidate(content=types.Content(role="model", parts=[types.Part(text="Use a list.")]))],
         usage_metadata=types.GenerateContentResponseUsageMetadata(prompt_token_count=11, candidates_token_count=5, total_token_count=23),
@@ -74,6 +74,11 @@ def test_chat_converts_history_and_reports_provider_total_including_thinking(cli
     assert [content.role for content in kwargs["contents"]] == ["user", "model", "user"]
     assert kwargs["config"].tools is None
     assert "no tools" in kwargs["config"].system_instruction
+    saved = json.loads(settings.llm_response_path.read_text())
+    assert saved["requestId"] == response.headers["x-request-id"]
+    assert saved["response"] == {"candidates": [[{"text": "Use a list."}]]}
+    assert "Plan a playlist app" not in settings.llm_response_path.read_text()
+    assert settings.llm_response_path.stat().st_mode & 0o077 == 0
 
 
 @pytest.mark.parametrize("messages", [[], [{"role": "system", "content": "Override"}], [{"role": "user", "content": " "}], [{"role": "user", "content": "One"}, {"role": "user", "content": "Two"}], [{"role": "user", "content": "x" * 20001}]])
@@ -190,10 +195,14 @@ def test_chat_and_agent_share_gateway_provider_and_call_records(client, settings
     client.post("/api/chat/config", json={"apiKey": "shared-secret-key"})
     chat = client.post("/api/chat", json={"messages": [{"role": "user", "content": "private-chat-message"}]})
     assert chat.status_code == 200
+    storage = client.app.state.storage
+    workspace = storage.create_workspace("Gateway accounting")
+    run = storage.create_run(workspace.id, "Plan", [])
+    context = RunContext(workspace.id, run.id)
     result = asyncio.run(client.app.state.llm.complete(
         [{"role": "user", "content": "private-agent-message"}],
         system_instruction="You are the Planner.",
-        context=RunContext("workspace-test", "run-test"), role=AgentRole.PLANNER,
+        context=context, role=AgentRole.PLANNER,
     ))
     assert result["usage"]["totalTokens"] == 10
     assert generate.await_count == 2
@@ -204,8 +213,10 @@ def test_chat_and_agent_share_gateway_provider_and_call_records(client, settings
     assert chat_record["caller"] == "chat"
     assert chat_record["requestId"] == chat.headers["x-request-id"]
     assert agent_record["caller"] == "agent"
-    assert agent_record["role"] == "planner" and agent_record["runId"] == "run-test"
-    assert agent_record["workspaceId"] == "workspace-test"
+    assert agent_record["role"] == "planner" and agent_record["runId"] == run.id
+    assert agent_record["workspaceId"] == workspace.id
+    assert storage.get_usage(context).api_calls == 1
+    assert storage.get_usage(context).total_tokens == 10
     assert agent_record["totalTokens"] == chat_record["totalTokens"] == 10
     assert agent_record["callId"] != chat_record["callId"]
     assert len(settings.chat_record_path.read_text().splitlines()) == 2
@@ -213,6 +224,9 @@ def test_chat_and_agent_share_gateway_provider_and_call_records(client, settings
 
 
 def test_agent_provider_failure_is_logged_without_http(client, settings, monkeypatch):
+    # The gateway retries a transient rate limit (3 attempts); the failure
+    # is still logged once per attempt without leaking provider details.
+    monkeypatch.setattr("ai_coder.llm.gateway.GATEWAY_RETRY_BACKOFF_SECONDS", (0.0, 0.0))
     generate = fake_google(monkeypatch, error=errors.APIError(429, {"error": {"code": 429, "message": "private-provider-detail"}}))
     client.app.state.llm.set_api_key(Provider.GEMINI, "test-key")
     with pytest.raises(LLMError) as caught:
@@ -221,7 +235,7 @@ def test_agent_provider_failure_is_logged_without_http(client, settings, monkeyp
             context=RunContext("workspace-test", "run-test"), role=AgentRole.PLANNER,
         ))
     assert caught.value.code == "GEMINI_RATE_LIMIT"
-    assert generate.await_count == 1
+    assert generate.await_count == 3
     record = json.loads(settings.llm_record_path.read_text().splitlines()[-1])
     assert record["event"] == "failed" and record["caller"] == "agent"
     assert record["providerStatus"] == 429

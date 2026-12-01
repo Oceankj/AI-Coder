@@ -36,5 +36,14 @@ export function createWorkspaceHandlers({ store, baseUrl, latencyMs }: HandlerOp
       const workspace = store.get(String(params.workspaceId));
       return workspace ? HttpResponse.json(workspace.detail) : notFound();
     }),
+    http.delete(`${baseUrl}/workspaces/:workspaceId`, ({ params }) => {
+      const id = String(params.workspaceId);
+      const workspace = store.get(id);
+      if (!workspace) return notFound();
+      if (workspace.runs.some(({ detail }) => detail.status === "queued" || detail.status === "running"))
+        return apiError(409, "WORKSPACE_BUSY", "Stop generation before removing this workspace.");
+      store.delete(id);
+      return new HttpResponse(null, { status: 204 });
+    }),
   ];
 }

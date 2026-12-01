@@ -379,7 +379,7 @@ export function createChatPanel(initial?: CanvasWorkspace) {
     if (notice.kind === "handoff") {
       const entry = element("div", "chat-message handoff-message");
       if (notice.taskId) entry.dataset.taskId = notice.taskId;
-      const legacy = notice.featureTitle === undefined
+      const legacy = notice.featureTitle == null
         ? notice.text.match(/^([\s\S]*?)\n\nFeature: ([^\n]+)(?:\n([\s\S]*))?$/)
         : null;
       const title = notice.featureTitle ?? legacy?.[2];
@@ -574,7 +574,7 @@ export function createChatPanel(initial?: CanvasWorkspace) {
       }
     });
   }
-  function selectWorkspace(next: ChatSession) {
+  function selectWorkspace(next: ChatSession = general) {
     workspace = next;
     project.textContent = workspace.name;
     project.title = workspace.name;

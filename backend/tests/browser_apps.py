@@ -9,22 +9,23 @@ from unittest.mock import AsyncMock, PropertyMock, patch
 from ai_coder.config import load_settings
 from ai_coder.main import create_app
 from ai_coder.llm.codex import CodexAdapter
-from scripted_gemini import ScriptedGemini
+from scripted_gemini import structured_gemini, ScriptedGemini
 
 
 def tdd():
     # Each factory runs in its own disposable uvicorn process.
     patch(
-        "google.genai.models.AsyncModels.generate_content", new=AsyncMock(side_effect=ScriptedGemini())
+        "google.genai.models.AsyncModels.generate_content", new=AsyncMock(side_effect=structured_gemini(ScriptedGemini()))
     ).start()
     return create_app(replace(load_settings(), gemini_api_key="integration-fixture", groq_api_key=""))
 
 
 def codex():
     """Real HTTP/gateway/adapter conversion, with local login and model transport stubbed."""
-    async def run(self, prompt, schema, tools):
-        return self._decision(json.dumps({"content": "Hello from the Codex fixture.", "tool_calls": []}),
-                              {"input_tokens": 7, "output_tokens": 3}, tools, 1)
+    async def run(self, prompt, schema):
+        return json.dumps({"content": "Hello from the Codex fixture.", "tool_calls": []}), {
+            "input_tokens": 7, "output_tokens": 3,
+        }
 
     patch.object(CodexAdapter, "configured", new_callable=PropertyMock, return_value=True).start()
     patch.object(CodexAdapter, "login_configured", new=AsyncMock(return_value=True)).start()

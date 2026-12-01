@@ -141,13 +141,15 @@ def test_tester_runs_checks_over_mcp(storage, context):
             'import { test } from "node:test";\nimport assert from "node:assert/strict";\n'
             'import { add } from "./playlist.js";\ntest("adds", () => assert.equal(add(1, 2), 3));\n'
         )})
-        return await session.call_tool("runChecks", {})
+        (project / "old.test.js").write_text("throw Error('unrelated failure')")
+        return await session.call_tool("runChecks", {"path": "add.test.js"})
 
     result = session_run(storage, context, TESTER, steps)
 
     assert not result.isError
     assert result.structuredContent["outcome"] == "passed"
     assert result.structuredContent["passed"] == 1
+    assert result.structuredContent["testFile"] == "add.test.js"
     assert storage.list_check_executions(context)[0].outcome == "passed"
 
 

@@ -29,7 +29,7 @@ from ai_coder.config import Provider
 
 class AgentRole(str, Enum):
     PLANNER = "planner"
-    ARCHITECT = "architect"
+    ARCHITECT = "architect"  # Historical task and event records.
     CODER = "coder"
     TESTER = "tester"
 
@@ -113,10 +113,14 @@ class RunRecord(CamelModel):
     active_role: AgentRole | None = None
     error: str | None = None
     checks: Checks = Field(default_factory=Checks)
-    # Repair rounds used so far, across all features (the budget is shared).
+    # Repair rounds used so far, across all features (the global budget).
     coordinator_report: str | None = Field(default=None, exclude_if=lambda value: value is None)
     continuation: dict | None = Field(default=None, exclude_if=lambda value: value is None)
     repair_count: int = 0
+    # Repair rounds used per feature (key: feature index), bounded by
+    # max_repairs_per_feature so one bad feature cannot eat the whole run.
+    # Omitted from run.json while empty so existing snapshots stay identical.
+    feature_repair_counts: dict[int, int] = Field(default_factory=dict, exclude_if=lambda value: not value)
     provider: Provider = Provider.GEMINI
     input: RunInput
 
@@ -214,6 +218,7 @@ class CheckExecution(CamelModel):
 
     id: int
     command: str
+    test_file: str | None = None  # None for project-wide and historical executions.
     started_at: str
     finished_at: str
     exit_code: int | None  # None when the process was killed by the timeout
@@ -222,3 +227,4 @@ class CheckExecution(CamelModel):
     failed: int
     outcome: Literal["passed", "failed"]
     log: str  # tail of stdout + stderr, bounded in size
+    missing_selectors: list[str] = Field(default_factory=list, exclude_if=lambda values: not values)

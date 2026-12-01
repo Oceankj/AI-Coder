@@ -10,8 +10,8 @@ export interface TaskNotice {
   kind?: "handoff";
   taskId?: string;
   role?: "planner" | "architect" | "tester" | "coder";
-  featureTitle?: string;
-  featureDescription?: string;
+  featureTitle?: string | null;
+  featureDescription?: string | null;
 }
 
 export interface ChatHistory {
@@ -67,8 +67,8 @@ function validHistory(value: unknown): ChatHistory | undefined {
     ["queued", "running", "blocked", "completed", "failed", "stopped"].includes(notice.state) &&
     (notice.kind === undefined || (notice.kind === "handoff" &&
       typeof notice.taskId === "string" && ["planner", "architect", "tester", "coder"].includes(notice.role ?? "") &&
-      (notice.featureTitle === undefined || typeof notice.featureTitle === "string") &&
-      (notice.featureDescription === undefined || typeof notice.featureDescription === "string")))
+      (notice.featureTitle == null || typeof notice.featureTitle === "string") &&
+      (notice.featureDescription == null || typeof notice.featureDescription === "string")))
   )) return;
   return {
     messages: history.messages,

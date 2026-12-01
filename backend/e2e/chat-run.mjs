@@ -25,7 +25,9 @@ try {
   assert.equal(run.status, "completed");
   const { events } = await (await page.request.get(base + "/events")).json();
   const checks = events.filter(e => e.type === "checks");
-  assert.deepEqual(checks.map(e => e.message.match(/\((\w+)\)/)[1]), ["failed", "failed", "passed"]);
+  assert.deepEqual(checks.map(e => e.message.match(/\((\w+)\)/)[1]), ["failed", "failed", "passed", "passed"]);
+  assert.ok(checks.slice(0, 3).every(e => e.message.includes("[add.test.js]")));
+  assert.match(checks[3].message, /Regression.*\[project suite\]/);
   await page.getByRole("button", { name: "add.cjs", exact: true }).click();
   const preview = page.getByRole("dialog", { name: "add.cjs", exact: true });
   await preview.getByText(/exports\.add/, { exact: false }).last().waitFor();
@@ -34,7 +36,7 @@ try {
   const zip = await page.request.get(base + "/download");
   assert.equal(zip.headers()["content-type"], "application/zip");
   assert.deepEqual(apiErrors, []);
-  console.log("PASS  chat → Coordinator → Planner → Tester → Red → Coder → repair → Green → report → ZIP", runId);
+  console.log("PASS  chat → Coordinator → Planner → Tester → Red → Coder → repair → Green → regression → report → ZIP", runId);
   for (const check of checks) console.log(check.message);
 } finally {
   await browser.close();

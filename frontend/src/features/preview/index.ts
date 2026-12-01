@@ -18,10 +18,33 @@ export function createProjectPreview(root: HTMLElement, refresh: () => void) {
   const connect = button("Set preview URL", "code"),
     reload = button("Reload preview", "refresh"),
     external = button("Open in new tab", "external");
-  actions.append(connect, reload, external);
+  const spotify = element("a", "", "Open Spotify (new tab)");
+  spotify.hidden = true;
+  spotify.target = "_blank";
+  spotify.rel = "noopener noreferrer";
+  actions.append(spotify, connect, reload, external);
   toolbar.append(tab, address, actions);
   const body = element("div", "preview-body");
   root.append(toolbar, body);
+  const backend = new URL(import.meta.env.VITE_API_BASE_URL || "/api", location.href);
+  window.addEventListener("message", (event) => {
+    if (!workspace?.automaticPreviewUrl || workspace.previewUrl ||
+        event.source !== body.querySelector("iframe")?.contentWindow ||
+        event.origin !== new URL(workspace.automaticPreviewUrl).origin ||
+        event.data?.type !== "ai-coder:spotify-open" || typeof event.data.url !== "string") return;
+    try {
+      const url = new URL(event.data.url);
+      if (url.origin !== backend.origin || url.username || url.password || url.hash) return;
+      const connectPage = url.pathname === "/spotify/" && !url.search;
+      const reviewPage = url.pathname === "/spotify/review" && /^\?draft=[\w-]{32}$/.test(url.search);
+      if (!connectPage && !reviewPage) return;
+      spotify.href = url.href;
+      spotify.textContent = connectPage ? "Connect Spotify (new tab)" : "Review Spotify playlist (new tab)";
+      spotify.hidden = false;
+    } catch {
+      // Ignore malformed URLs sent by preview content.
+    }
+  });
   const connection = createInputDialog({
     id: "preview-url",
     title: "Connect project UI",
@@ -98,6 +121,8 @@ export function createProjectPreview(root: HTMLElement, refresh: () => void) {
     }
     if (reloadWorkspace === next) reloadWorkspace = undefined;
     embedded = undefined;
+    spotify.hidden = true;
+    spotify.removeAttribute("href");
     body.replaceChildren();
     if (!next || next.loading || next.error) {
       body.append(

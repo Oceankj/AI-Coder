@@ -159,7 +159,7 @@ test("workspace project files survive a new run and app reload", async ({ page }
   await expect(page.getByRole("button", { name: "project.md" })).toBeVisible();
 });
 
-test("automatically loads a newly generated workspace on its isolated origin", async ({ page }) => {
+test("automatically loads the new browser starter on its isolated origin", async ({ page }) => {
   const previewOrigin = "http://127.0.0.1:15176/";
   let generated = false;
   status = "running";
@@ -171,7 +171,9 @@ test("automatically loads a newly generated workspace on its isolated origin", a
     http.get(`${base}/workspaces/workspace-1/runs/:runId/events`, ({ request }) => {
       const after = Number(new URL(request.url).searchParams.get("after"));
       return HttpResponse.json({
-        events: generated && after < 2 ? [{ id: 2, type: "tool_result", message: "coder → writeFile: completed" }] : [],
+        events: generated && after < 2
+          ? [{ id: 2, type: "starter_created", message: "Created styles.css, app.js, index.html." }]
+          : [],
         nextCursor: generated ? 2 : 1,
       });
     }),

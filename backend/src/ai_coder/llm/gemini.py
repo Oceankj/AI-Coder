@@ -10,7 +10,9 @@ from google import genai
 from google.genai import errors, types
 
 from ai_coder.config import Provider
+from ai_coder.llm.adapter import ResponseCapture
 from ai_coder.llm.errors import LLMError
+from ai_coder.llm.structured_output import InvalidToolReply, NativeStructuredRequest
 
 class GeminiAdapter:
     name = Provider.GEMINI
@@ -34,9 +36,19 @@ class GeminiAdapter:
         # App-local, single-user configuration. Never written to disk or returned.
         self._api_key = api_key
 
-    async def complete(self, messages: list[dict], *, system_instruction: str, tools: list[dict] | None = None) -> dict:
-        if not self.configured:
+    async def complete(
+        self, messages: list[dict], *, system_instruction: str, tools: list[dict] | None = None,
+        response_schema: dict | None = None, capture_response: ResponseCapture | None = None,
+    ) -> dict:
+        api_key = self._api_key
+        if not api_key:
             raise LLMError(409, "GEMINI_KEY_REQUIRED", "Add your Gemini API key to start chatting.")
+        structured = None
+        if response_schema is not None:
+            structured = NativeStructuredRequest(response_schema, tools)
+            messages = structured.messages(messages)
+            system_instruction = structured.instructions(system_instruction)
+            tools = None
         started = perf_counter()
         provider_started = None
         def metadata(provider_status=None):
@@ -47,7 +59,7 @@ class GeminiAdapter:
             }
         try:
             async with genai.Client(
-                api_key=self._api_key,
+                api_key=api_key,
                 http_options=types.HttpOptions(
                     timeout=int(self.timeout_seconds * 1000),
                     retry_options=types.HttpRetryOptions(attempts=1),
@@ -59,6 +71,8 @@ class GeminiAdapter:
                     contents=_contents(messages),
                     config=types.GenerateContentConfig(
                         system_instruction=system_instruction,
+                        response_mime_type="application/json" if structured is not None else None,
+                        response_json_schema=structured.schema if structured is not None else None,
                         tools=[types.Tool(function_declarations=[
                             types.FunctionDeclaration(name=t["name"], description=t["description"],
                                                       parameters_json_schema=t["parameters"]) for t in tools
@@ -70,6 +84,8 @@ class GeminiAdapter:
         except Exception as error:
             provider_status = error.code if isinstance(error, errors.APIError) else None
             raise _provider_error(error, metadata(provider_status)) from None
+        if capture_response is not None:
+            await capture_response(_model_response(response), secret=api_key)
         parts = response.candidates[0].content.parts or [] if response.candidates and response.candidates[0].content else []
         text = "".join(part.text for part in parts if part.text and not part.thought)
         calls = [{"name": part.function_call.name, "args": part.function_call.args or {},
@@ -77,7 +93,7 @@ class GeminiAdapter:
         if not text.strip() and not calls:
             raise LLMError(502, "GEMINI_EMPTY_REPLY", "Gemini returned no text. Try rephrasing your message.", metadata=metadata(200))
         usage = response.usage_metadata
-        return {
+        result = {
             **({"toolCalls": calls, "providerContent": response.candidates[0].content.model_dump(mode="json", exclude_none=True)} if calls else {}),
             "message": {"role": "assistant", "content": text},
             "model": self.model,
@@ -90,6 +106,30 @@ class GeminiAdapter:
                 "totalTokens": getattr(usage, "total_token_count", None),
             },
         }
+        if structured is not None:
+            if calls:
+                raise LLMError(502, "GEMINI_INVALID_REPLY", "Expected native structured output.", metadata=metadata(200))
+            try:
+                result.update(structured.output(text))
+            except InvalidToolReply as error:
+                raise LLMError(502, "GEMINI_INVALID_REPLY", str(error), metadata=metadata(200)) from None
+        return result
+
+
+def _model_response(response) -> dict:
+    candidates = []
+    for candidate in response.candidates or []:
+        parts = []
+        if candidate.content:
+            for part in candidate.content.parts or []:
+                if part.thought:
+                    continue
+                if part.text is not None:
+                    parts.append({"text": part.text})
+                if part.function_call is not None:
+                    parts.append({"functionCall": part.function_call.model_dump(mode="json", exclude_none=True)})
+        candidates.append(parts)
+    return {"candidates": candidates}
 
 
 def _provider_error(error: Exception, metadata: dict) -> LLMError:

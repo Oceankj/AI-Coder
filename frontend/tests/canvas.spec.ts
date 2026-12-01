@@ -365,7 +365,28 @@ test("completed workspace downloads its generated ZIP", async ({ page }) => {
   await expect(button).toBeVisible();
   const download = page.waitForEvent("download");
   await button.click();
-  expect((await download).suggestedFilename()).toBe("run-1.zip");
+  expect((await download).suggestedFilename()).toBe("playlist-mixer.zip");
+});
+
+test("workspace removal requires confirmation and updates the active workspace", async ({ page }) => {
+  await page.goto("/");
+  const removeMixer = page.getByRole("button", { name: "Remove playlist-mixer", exact: true });
+  const dialog = page.getByRole("dialog", { name: "Remove workspace", exact: true });
+  await removeMixer.click();
+  await expect(dialog.getByRole("button", { name: "Cancel" })).toBeFocused();
+  await page.keyboard.press("Escape");
+  await expect(dialog).toBeHidden();
+  await expect(removeMixer).toBeFocused();
+
+  await removeMixer.click();
+  await dialog.getByRole("button", { name: "Remove workspace", exact: true }).click();
+  await expect(removeMixer).toHaveCount(0);
+  await expect(page.locator(".chat-project")).toHaveText("project-notes");
+
+  await page.getByRole("button", { name: "Remove project-notes", exact: true }).click();
+  await dialog.getByRole("button", { name: "Remove workspace", exact: true }).click();
+  await expect(page.getByText("No workspaces yet. Create one to get started.")).toBeVisible();
+  await expect(page.locator(".chat-project")).not.toHaveText("project-notes");
 });
 
 test("file preview closes on backdrop clicks and keeps content clicks open", async ({

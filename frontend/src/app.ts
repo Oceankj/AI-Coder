@@ -7,6 +7,7 @@ import { createNotice } from "./components/feedback";
 import { createWorkspaceStore } from "./features/workspaces/store";
 import { createWorkspaceSidebar } from "./features/workspaces/sidebar";
 import { createWorkspaceDialog } from "./features/workspaces/create";
+import { createWorkspaceRemoveDialog } from "./features/workspaces/remove";
 import { createFilePreview } from "./features/artifacts";
 import { createProjectPreview } from "./features/preview";
 import { createChatPanel } from "./features/generation";
@@ -20,17 +21,6 @@ const openFile = createFilePreview();
 const preview = createProjectPreview(shell.preview, () => {
   void store.refresh();
 });
-const sidebar = createWorkspaceSidebar(
-  shell.list,
-  store.select,
-  (file, workspace) => {
-    void openFile(file, workspace.name);
-  },
-  () => {
-    void store.load();
-  },
-  announce,
-);
 const chat = createChatPanel();
 const openCreate = createWorkspaceDialog((summary) => {
   const workspace = store.add(summary);
@@ -41,6 +31,22 @@ const add = button("Create workspace", "plus");
 add.onclick = openCreate;
 shell.actions.append(add);
 shell.create.onclick = openCreate;
+const openRemove = createWorkspaceRemoveDialog(store.remove, (workspace) => {
+  announce(`Removed ${workspace.name}.`);
+  (shell.list.querySelector<HTMLButtonElement>(".workspace-select[aria-current]") ?? add).focus();
+}, announce);
+const sidebar = createWorkspaceSidebar(
+  shell.list,
+  store.select,
+  (file, workspace) => {
+    void openFile(file, workspace.name);
+  },
+  openRemove,
+  () => {
+    void store.load();
+  },
+  announce,
+);
 store.subscribe((change) => {
   const { active } = store.state;
   if (change.type === "task" && change.workspace) {
@@ -49,8 +55,8 @@ store.subscribe((change) => {
       chat?.updateTask(change.workspace.taskStatus!);
     return;
   }
-  if (change.type === "selection" && active) {
-    sidebar.expand(active.id);
+  if (change.type === "selection") {
+    if (active) sidebar.expand(active.id);
     chat.selectWorkspace(active);
   }
   sidebar.render(store.state);

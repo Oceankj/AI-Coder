@@ -5,22 +5,22 @@
 
 This document records the agreed architecture.
 
-Workspace chat enters through the Coordinator. LangGraph runs the Planner, Architect, Tester, Coder and the selected project test runner. The [workflow diagrams](coordinator-tdd.md) show routing, the [code guide](langgraph-code-guide.md) maps the implementation, and the [backend specification](backend-spec.md) describes persisted run data.
+Workspace chat enters through the Coordinator. LangGraph runs the Planner, Tester, Coder and the fixed Node test runner. The [workflow diagrams](coordinator-tdd.md) show routing, the [code guide](langgraph-code-guide.md) maps the implementation, and the [backend specification](backend-spec.md) describes persisted run data.
 
 ## Decisions
 
 | Area | Decision |
 | --- | --- |
-| Collaboration pattern | LangGraph schedules each role and records task handoffs. Workers use role-scoped MCP file tools. |
-| Runtime agents | Coordinator, Planner, Architect, Tester and Coder. |
-| Generated application | HTML/CSS/JavaScript with `node --test` or installed Jest selected by the project's test script. Registry npm dependencies may be installed inside each workspace's `project/`. |
+| Collaboration pattern | LangGraph schedules each role and records task handoffs. Planner assigns file targets and the workflow writes validated worker responses. |
+| Runtime agents | Coordinator, Planner, Tester and Coder. |
+| Generated application | Native HTML/CSS/JavaScript with a fixed `node:test` runner. Extra registry npm packages require user approval. |
 | Backend framework | FastAPI (Python 3.11+), serving the contract in [interfaces.md](./interfaces.md) on port 8000. |
 | MCP | Official `mcp` Python SDK (FastMCP), **stdio** transport. Each agent session starts its own MCP server subprocess. |
 | LLM | Google Gemini via the `google-genai` SDK (AI Studio, free tier). Automatic function calling is disabled; the agent runtime runs its own tool loop so every model call is counted. |
 | API keys | Each member uses their own AI Studio key (`GEMINI_API_KEY` in an uncommitted `.env`). The demo uses one key with its daily quota left unused beforehand. |
 | Testing strategy | Black-box: the Tester writes tests from the requirements and the Planner's interface spec, without reading the implementation. Only the Coder changes code during repairs. |
 | Feature-by-feature flow | The Planner splits the work into at most 4 features (`max_features`). Each feature goes through Tester authorship, a deterministic pre-implementation run, Coder implementation if needed, and a full regression run. |
-| Repair limit | At most 3 repair rounds per run (`max_repairs`), shared by all features. A feature that cannot be repaired stops the run and the run reports the real test result. |
+| Repair limit | At most 4 repair rounds per feature (`max_repairs_per_feature`) and at most 6 per run (`max_repairs`). A feature that cannot be repaired stops the run and the run reports the real test result. Transient provider errors do not consume budget: the gateway retries them, and an interrupted turn resumes at the same node. |
 | Time limit | Each agent call may take at most 10 minutes (`agent_timeout_seconds`); a hung agent is cancelled and the run fails, so it cannot block its workspace. |
 | Coordination | The LangChain Coordinator interprets chat intent. LangGraph routes each feature using structured Tester diagnoses and recorded Node outcomes. |
 | Development mode | Integration tests use scripted provider responses through the production gateway. Normal development uses the provider selected for that run. |
@@ -29,13 +29,13 @@ Workspace chat enters through the Coordinator. LangGraph runs the Planner, Archi
 
 The [Coordinator and TDD workflow diagrams](coordinator-tdd.md) describe the current production flow. The browser calls HTTP for chat, workspace and run reads, progress, file previews, usage records, and ZIP download. `POST /api/chat` is the run creation entry point: the Coordinator calls `startRun` or `resumeRun` through the internal `RunService`.
 
-LangGraph passes task context to Planner, Architect, Tester, and Coder and records their results in storage. Each worker starts a role-scoped MCP server over stdio to list or read project files, and Coder or Tester may write within their roles. The deterministic Red and Green nodes call the shared Node test execution service directly; the MCP `runChecks` tool remains available to Tester but is not used by the graph. All model calls share the LLM gateway and call records.
+LangGraph passes task context to Planner, Tester, and Coder and records their results in storage. The workflow supplies bounded contents and writes role-authorized targets. Workers can request additional reads through the same file-permission boundary as MCP. The deterministic Red and Green nodes call the shared Node test execution service directly; the MCP `runChecks` tool remains available to Tester but is not used by the graph. All model calls share the LLM gateway and call records.
 
 ### Shared files on disk
 
 | File | Written by | Read by |
 | --- | --- | --- |
-| `project/` | MCP `writeFile` | MCP file tools, HTTP preview and download, Node runner |
+| `project/` | Workflow file authoring and MCP `writeFile` | MCP file tools, HTTP preview and download, Node runner |
 | `run.json` | Backend orchestration | Backend run APIs |
 | `tasks.json` | Backend orchestration | Backend orchestration |
 | `checks.json` | Shared test execution service | Backend routing and run APIs |
@@ -52,8 +52,7 @@ The MCP server treats every agent argument as untrusted:
   traversal segments, and symlink escapes are rejected.
 - Role permissions are enforced: only the Coder writes application files; the
   Tester writes test files only and may read tests and package.json, but cannot read application source.
-- `runChecks` selects one of two fixed commands (`node --test` or installed
-  Jest) from `package.json`, with a timeout and bounded output. No arbitrary
+- `runChecks` executes the fixed Node test command with a timeout and bounded output. No arbitrary
   shell command is exposed.
 
 ## Multiple workspaces

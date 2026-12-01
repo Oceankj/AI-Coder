@@ -48,7 +48,7 @@ def test_is_test_file(path, expected):
         (PLANNER, "mix.test.js", True, False),
         (CODER, "playlist.js", True, True),
         (CODER, "index.html", True, True),
-        (CODER, "package.json", True, True),
+        (CODER, "package.json", True, False),
         (CODER, "mix.test.js", True, False),  # tests are the spec
         (TESTER, "mix.test.js", True, True),
         (TESTER, "playlist.js", False, False),  # black-box testing
@@ -72,7 +72,7 @@ def test_denied_message_tells_the_model_what_is_allowed(tmp_path):
     """The refusal is readable and explains the rule, so the LLM can recover."""
     with pytest.raises(PermissionDeniedError, match=r"tester may not read 'playlist.js'.*only test files"):
         authorize_read(TESTER, tmp_path, "playlist.js")
-    with pytest.raises(PermissionDeniedError, match=r"fix the application code"):
+    with pytest.raises(PermissionDeniedError, match=r"write application files only"):
         authorize_write(CODER, tmp_path, "mix.test.js")
     with pytest.raises(PermissionDeniedError, match=r"Planner does not write files"):
         authorize_write(PLANNER, tmp_path, "plan.md")

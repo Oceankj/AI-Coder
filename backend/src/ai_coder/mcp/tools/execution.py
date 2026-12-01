@@ -18,18 +18,19 @@ class ExecutionTools:
         self.scope = scope
         self.timeout_seconds = timeout_seconds
 
-    async def run_checks(self) -> dict[str, Any]:
+    async def run_checks(self, test_file: str | None = None) -> dict[str, Any]:
         if self.scope.role is not AgentRole.TESTER:
             raise PermissionDeniedError(
                 f"Only the Tester runs checks; the {self.scope.role.value} may not call runChecks."
             )
         execution = await run_checks(
-            self.scope.storage, self.scope.context, timeout_seconds=self.timeout_seconds
+            self.scope.storage, self.scope.context, test_file=test_file, timeout_seconds=self.timeout_seconds
         )
         if execution.exit_code is None and not execution.timed_out:
             raise RuntimeError(execution.log)
         return {
             "outcome": execution.outcome,
+            "testFile": execution.test_file,
             "passed": execution.passed,
             "failed": execution.failed,
             "exitCode": execution.exit_code,

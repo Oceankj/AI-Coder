@@ -3,312 +3,334 @@
 """Feature-by-feature LangGraph workflow. The runner owns check outcomes."""
 
 import asyncio
-import json
-import inspect
 import re
+from functools import partial
 from pathlib import Path
 from typing import Literal, TypedDict
 
-from langchain_core.exceptions import OutputParserException
-from langchain_core.output_parsers import PydanticOutputParser
 from langgraph.graph import END, START, StateGraph
-from pydantic import BaseModel
+from langgraph.types import Command
 
-from ai_coder.config import Provider
-from ai_coder.agents.coder import implement
-from ai_coder.agents.architect import ReviewDecision, design_environment, review_project
-from ai_coder.agents.coordinator import report_result
-from ai_coder.agents.planner import Plan, specify
-from ai_coder.agents.runtime import AgentBudgetExceeded, GatewayModel, file_tools, invoke
-from ai_coder.agents.tester import Assessment, Decision, assess_execution, write_cases
+from ai_coder.agents.coder import Coder
+from ai_coder.agents.coordinator import Coordinator
+from ai_coder.agents.planner import Planner
+from ai_coder.agents.runtime import AgentBudgetExceeded, AgentExecutionError, AgentRuntime, TaskRecord
+from ai_coder.agents.tools import FileSnapshot
+from ai_coder.agents.tester import Assessment, Decision, Tester
 from ai_coder.llm.errors import LLMError
 from ai_coder.models import RUN_STOP_REQUESTED, AgentRole, TaskFeature
-from ai_coder.workspaces.checks import TestRunnerError, run_checks, test_runner_for_project
-from ai_coder.workspaces.environment import (
-    EnvironmentError, environment_initialized, mark_environment_initialized,
-    missing_npm_package, prepare_environment,
+from ai_coder.mcp.tools.files import FileTools
+from ai_coder.mcp.tools.scope import ToolScope
+from ai_coder.workspaces.browser import (
+    BROWSER_STARTER_FILES, TEST_HARNESS_CONTRACT_MARKER, TEST_LOADER_PATH,
+    seed_browser_project, seed_test_loader,
 )
-from ai_coder.workspaces.permissions import is_test_file
-from ai_coder.workspaces.service import InvalidPathError, resolve_project_path
+from ai_coder.workspaces.checks import IMPORT_SCOPE_CHECK, SYNTAX_FAILURE, run_checks
+from ai_coder.workspaces.style_checks import STYLELINT_COMMAND, STYLELINT_VERSION, run_stylelint
+from ai_coder.workspaces.environment import (
+    BROWSER_TEST_PACKAGES, PackageInstallError, PackageRequested, missing_npm_package, install_approved_packages,
+)
+from ai_coder.workspaces.permissions import authorize_read, can_read, is_test_file
+from ai_coder.workspaces.spotify import SPOTIFY_CAPABILITY, SPOTIFY_CONTRACT
 
 
-Route = Literal["tests", "code", "advance", "pause", "environment", "environment_fix", "architecture", "plan", "red", "green"]
+Route = Literal["tests", "code", "advance", "pause"]
 Phase = Literal["Red", "Green"]
+
+
+def planner_feature_input(feature: dict) -> dict:
+    """Present a stored feature in the Planner's output shape when revising it."""
+    browser_checks = feature.get("browserChecks") or {}  # Pre-Stylelint continuations.
+    return {
+        "title": feature["title"],
+        "criteria": feature["criteria"],
+        "checks": {
+            "testFiles": feature.get("testFiles", []),
+            "stylesheets": feature.get("cssFiles", browser_checks.get("stylesheets", [])),
+        },
+        "implementationFiles": feature.get("implementationFiles", []),
+        "relatedFiles": feature.get("relatedFiles", []),
+        "publicInterface": feature.get("publicInterface"),
+    }
 # Each feature or repair may visit several graph nodes; leave room for routing and reporting.
 GRAPH_STEPS_PER_FEATURE_OR_REPAIR = 12
-MAX_REVIEW_FILE_CHARS = 6_000
-MAX_REVIEW_TOTAL_CHARS = 18_000
+MAX_FILE_CONTEXT_CHARS = 18_000
+# A test-harness viability failure routes back to Tester without spending
+# repair budget; cap those rewrites per feature so a broken harness cannot
+# loop the graph forever.
+MAX_VIABILITY_REPAIRS_PER_FEATURE = 2
+# What the diagnoser needs to tell a harness defect from an implementation
+# defect: the fixed runner command, and which realm (Node or JSDOM) runs the
+# import. The runner executes test files in Node; a JSDOM document created
+# inside a test is a separate realm.
+DIAGNOSIS_HARNESS_CONTEXT = (
+    "The runner executes test files in Node.js with the fixed command in execution.command. "
+    "A JSDOM document created inside a test is a separate realm: code imported with import() or "
+    "require() in the test runs in Node. App code can access the test DOM when the test installs "
+    "the document globally, uses test/helpers/loadApp.js, or passes the document or mount to the app."
+)
 
 
 class State(TypedDict, total=False):
     resume_node: str
-    retry_node: str
     spec: str
     features: list[dict]
     index: int
     execution: dict
     assessment: dict
     clarification: str
-    route: Route
-    environment: dict
-    environment_result: str
-    test_runner: str
-    environment_error: str
-    environment_repair: bool
-    environment_consulted: bool
-    environment_return: str
-    review_feedback: str
-    review: dict
+    phase: Phase
+    file_index: int
+    browser_starter: bool
+    spotify_enabled: bool
+    existing_files: list[str]
+    viability_repairs: dict
+    rejected_stylesheet: dict
+
+
+def needs_file_plan(features):
+    return any(
+        not feature.get("implementationFiles") or not (feature.get("testFiles") or feature.get("cssFiles") or feature.get("browserChecks"))
+        for feature in features
+    )
 
 
 class WorkflowBlock(Exception):
     """A recoverable condition that needs user input."""
 
 
+class RejectedStylesheet(WorkflowBlock):
+    def __init__(self, execution):
+        super().__init__(execution["log"])
+        self.execution = execution
+
+
 class TDDRun:
     def __init__(self, storage, gateway, settings, context):
-        self.storage, self.settings, self.gateway = storage, settings, gateway
+        self.storage, self.settings = storage, settings
         self.ctx = context
-        self.provider = self.run_record().provider
+        self.runtime = AgentRuntime(
+            gateway=gateway, provider=self.run_record().provider, settings=settings,
+            context=context, storage=storage,
+        )
         self.checkpoint = None
+        self.test_packages = {}
 
     def run_record(self):
         return self.storage.get_run(self.ctx.workspace_id, self.ctx.run_id)
 
-    async def run_agent(self, role, prompt, payload, *, stage, schema=None, writable=False,
-                        use_file_tools=True, write_only=None):
-        self.storage.update_run(self.ctx, active_role=role)
-        self.storage.append_event(self.ctx, "role_started", stage, role=role)
-        model = GatewayModel(gateway=self.gateway, provider=self.provider, storage=self.storage, role=role, context=self.ctx)
-        self.storage.publish_task(
-            self.ctx,
-            role,
-            prompt,
-            plan=payload.get("spec"),
-            feature=TaskFeature.model_validate(payload["taskFeature"])
-            if "taskFeature" in payload
-            else None,
-            repair=(payload.get("assessment") or {}).get("decision")
-            in (Decision.TEST_INVALID, Decision.IMPLEMENTATION_DEFECT),
-            previous_failure=(payload.get("execution") or {}).get("log"),
-        )
-        written = [] if writable else None
-        parser = PydanticOutputParser(pydantic_object=schema) if schema else None
-        if parser:
-            prompt += "\n" + parser.get_format_instructions()
-        async with file_tools(
-            self.settings, self.ctx, role, self.storage,
-            written_paths=written,
-            enabled=use_file_tools,
-            budget=model.budget,
-            write_only=write_only,
-        ) as tools:
-            try:
-                messages = await invoke(
-                    model, prompt, [("user", json.dumps(payload))], tools, self.settings.agent_timeout_seconds
-                )
-                summary = messages[-1].text
-            except AgentBudgetExceeded as error:
-                raise WorkflowBlock(str(error)) from error
-            except LLMError as error:
-                if not (writable and written and self.provider == Provider.GROQ
-                        and error.code in {"GROQ_RATE_LIMIT", "GROQ_TOOL_CALL_INVALID", "GROQ_TIMEOUT"}):
-                    raise
-                self.storage.append_event(
-                    self.ctx, "agent_interrupted",
-                    f"{role.value} wrote {len(written)} file(s); checking project after {error.code}.", role=role,
-                )
-                summary = f"Wrote {', '.join(written)}; checking project after {error.code}."
-        if writable and not written:
-            raise WorkflowBlock(
-                f"{role.value.capitalize()} finished without writing a permitted project file."
-            )
-        result = parser.parse(summary) if parser else summary
-        features = (
-            [{"title": f.title, "description": "\n".join(f.criteria)} for f in result.features]
-            if isinstance(result, Plan)
-            else []
-        )
-        self.storage.submit_result(
-            self.ctx,
-            role,
-            summary=result.model_dump_json() if isinstance(result, BaseModel) else result,
-            artifact_paths=written or [],
-            outcome="success",
-            features=features,
-        )
-        return result
-
-    async def plan(self, state):
-        revising = (bool(state.get("features"))
-                    and state.get("index", 0) < len(state["features"])
-                    and not state.get("review_feedback"))
+    async def specify(self, state):
+        index = state.get("index", 0)
+        previous = state.get("features") or []
+        pending = previous[index:]
+        legacy = needs_file_plan(pending)
+        revising = bool(pending)
         payload = {
             "request": self.run_record().input.to_json(),
             "clarification": state.get("clarification"),
-            "existingFiles": [file.path for file in self.storage.list_project_files(self.ctx)],
-            "reviewFeedback": state.get("review_feedback"),
         }
+        spotify_marker = self.storage.workspace_dir(self.ctx.workspace_id) / SPOTIFY_CAPABILITY
+        request_text = " ".join([payload["request"]["description"], *payload["request"]["requirements"],
+                                 payload["clarification"] or ""])
+        enable_spotify = spotify_marker.is_file() or bool(re.search(r"\bSpotify\b", request_text, re.I))
+        if enable_spotify:
+            payload["spotifyRuntime"] = SPOTIFY_CONTRACT
+        existing_paths = [file.path for file in self.storage.list_project_files(self.ctx)]
         limit = self.settings.max_features
-        if revising:
+        if legacy:
+            payload.update(pendingFeatures=[planner_feature_input(item) for item in pending], previousSpec=state["spec"])
+            limit = len(pending)
+        elif revising:
             payload.update(
-                feature=state["features"][state["index"]],
-                previousSpec=state["spec"],
-                previousAssessment=state.get("assessment"),
-                execution=state.get("execution"),
+                feature=planner_feature_input(pending[0]), previousSpec=state["spec"],
+                previousAssessment=state.get("assessment"), execution=state.get("execution"),
             )
             limit = 1
-        plan = await specify(self.run_agent, payload, limit)
-        features = [f.model_dump() for f in plan.features]
-        if revising:
-            features = list(state["features"])
-            features[state["index"]] = plan.features[0].model_dump()
-        spec = state["spec"] + "\nClarification: " + plan.spec if revising else plan.spec
+        context_files = None
+        if existing_paths:
+            context_files = FileTools(ToolScope(self.storage, self.ctx, AgentRole.PLANNER))
+        plan = await Planner(self.runtime).specify(
+            payload, limit=limit, existing_paths=existing_paths, project_files=context_files, task_record=TaskRecord(),
+        )
+        if enable_spotify:
+            spotify_marker.touch()
+        features = [feature.to_handoff() for feature in plan.features]
+        if legacy:
+            features = previous[:index] + [
+                {**planned, "title": original["title"], "criteria": original["criteria"]}
+                for planned, original in zip(features, pending, strict=True)
+            ]
+            spec = state["spec"]
+        elif revising:
+            features = [*previous[:index], features[0], *pending[1:]]
+            spec = state["spec"] + "\nClarification: " + plan.spec
+        else:
+            spec = plan.spec
         return {
             "spec": spec,
             "features": features,
-            "index": state.get("index", 0) if revising else 0,
+            "spotify_enabled": enable_spotify,
+            "browser_starter": state.get("browser_starter", False) or (
+                plan.is_browser_app and "index.html" not in existing_paths
+            ),
+            "index": index if revising else 0,
             "assessment": {},
             "execution": {},
-            "review_feedback": "",
-            "environment_consulted": False,
-            "environment_repair": False,
+            "file_index": 0,
+            "existing_files": state.get("existing_files", [
+                path for path in existing_paths
+                if not state.get("browser_starter") or path not in BROWSER_STARTER_FILES
+            ]),
         }
 
-    def environment_gate(self, state):
-        """Reuse a prepared workspace; ask Architect only for first setup or a failure."""
-        if environment_initialized(self.storage.project_dir(self.ctx)):
-            self.storage.append_event(self.ctx, "environment_bypassed", "Reusing the workspace environment.")
-            return {"route": "environment", "environment": {"reason": "Existing workspace environment", "packages": {}}}
-        return {"route": "architecture"}
-
-    async def architecture(self, state):
-        manifest = self.storage.project_dir(self.ctx) / "package.json"
-        manifest_data = None
-        if manifest.is_file() and not manifest.is_symlink():
-            try:
-                parsed = json.loads(manifest.read_text(encoding="utf-8"))
-                manifest_data = {
-                    key: parsed.get(key) for key in ("type", "dependencies", "devDependencies")
-                    if isinstance(parsed, dict) and key in parsed
-                }
-            except (OSError, UnicodeError, json.JSONDecodeError):
-                manifest_data = {"error": "package.json is not readable JSON"}
-        plan = await design_environment(self.run_agent, {
-            "request": self.run_record().input.to_json(),
+    def feature_input(self, state):
+        task = {
             "spec": state["spec"],
-            "features": state["features"],
-            "existingFiles": [file.path for file in self.storage.list_project_files(self.ctx)],
-            "packageManifest": manifest_data,
-            "environmentError": state.get("environment_error"),
-        })
-        self.storage.append_event(self.ctx, "environment_plan", plan.reason, role=AgentRole.ARCHITECT)
-        return {"environment": plan.model_dump(), "environment_consulted": True,
-                "environment_repair": False}
+            "feature": state["features"][state["index"]],
+        }
+        if state.get("browser_starter"):
+            task["browserStarter"] = {"files": list(BROWSER_STARTER_FILES), "mount": "#app", "module": "app.js"}
+        if state.get("spotify_enabled"):
+            task["spotifyRuntime"] = SPOTIFY_CONTRACT
+        return task
 
-    async def environment(self, state):
-        self.storage.update_run(self.ctx, active_role=None)
-        packages = {} if state.get("environment_repair") else state["environment"]["packages"]
-        try:
-            result = await prepare_environment(self.storage.project_dir(self.ctx), packages,
-                                               timeout_seconds=self.settings.setup_timeout_seconds)
-            runner = test_runner_for_project(self.storage.project_dir(self.ctx))
-            if state.get("environment_consulted"):
-                mark_environment_initialized(self.storage.project_dir(self.ctx))
-        except (EnvironmentError, TestRunnerError) as error:
-            return self.environment_failure(str(error), state, repairable=getattr(error, "repairable", True))
-        self.storage.append_event(self.ctx, "environment_ready", f"{result} Test runner: {runner.value}.")
-        return {"route": state.get("environment_return") or "tests", "environment_result": result,
-                "environment_error": "", "test_runner": runner.value, "environment_return": "", "retry_node": ""}
-
-    def environment_failure(self, reason, state, *, repairable=True, return_to=None):
-        self.storage.append_event(self.ctx, "environment_failed", reason)
-        used = self.run_record().repair_count
-        return_to = return_to or state.get("environment_return") or "tests"
-        if not repairable:
-            return {"route": "pause", "assessment": {"reason": reason},
-                    "retry_node": "environment" if return_to == "tests" else return_to}
-        if used >= self.settings.max_repairs or "npm was not found" in reason:
-            return {"route": "pause", "assessment": {"reason": reason}}
-        self.storage.update_run(self.ctx, repair_count=used + 1)
-        if not state.get("environment_consulted"):
-            return {"route": "architecture", "environment_error": reason, "environment_return": return_to}
-        return {"route": "environment_fix", "environment_error": reason, "environment_return": return_to}
-
-    async def environment_fix(self, state):
-        await self.run_agent(
-            AgentRole.CODER,
-            "Coder environment repair. Fix only package.json dependency declarations using writeFile. "
-            "Use registry packages and explicit semver versions; no install scripts or URLs. "
-            "Do not edit tests or application code in this step.",
-            {"spec": state["spec"], "environment": state["environment"],
-             "environmentError": state["environment_error"]},
-            stage="Coder environment repair", writable=True, write_only={"package.json"},
+    def fixed_test_packages(self, state):
+        packages = {}
+        project_files = self.storage.list_project_files(self.ctx)
+        if (any(feature.get("cssFiles") or any(path.lower().endswith(".css") for path in feature.get("implementationFiles", []))
+                for feature in state.get("features", []))
+                or any(file.path.lower().endswith(".css") for file in project_files)):
+            packages["stylelint"] = STYLELINT_VERSION
+        if not (any(feature.get("testFiles") for feature in state.get("features", []))
+                or any(is_test_file(file.path) for file in project_files)):
+            return packages
+        planned_html = any(
+            path.lower().endswith(".html")
+            for feature in state.get("features", []) for path in feature.get("implementationFiles", [])
         )
-        return {"environment_repair": True}
+        project = self.storage.project_dir(self.ctx)
+        if state.get("browser_starter") or planned_html or (project / "index.html").is_file():
+            packages.update(BROWSER_TEST_PACKAGES)
+        return packages
 
-    def task(self, state):
+    async def prepare_test_environment(self, state):
+        if not self.test_packages and (packages := self.fixed_test_packages(state)):
+            approved = self.storage.approved_packages(self.ctx)
+            await install_approved_packages(
+                self.storage.project_dir(self.ctx), approved,
+                test_packages=packages, timeout_seconds=self.settings.setup_timeout_seconds,
+            )
+            self.test_packages = {name: approved.get(name, version) for name, version in packages.items()}
+            if "jsdom" in packages:
+                try:
+                    seed_test_loader(self.storage.project_dir(self.ctx))
+                except (OSError, ValueError) as error:
+                    reason = str(error) if isinstance(error, ValueError) else "Could not create the DOM test loader."
+                    raise WorkflowBlock(reason) from error
+
+    async def write_tests(self, state):
+        if state.get("browser_starter"):
+            try:
+                created = seed_browser_project(self.storage.project_dir(self.ctx))
+            except (OSError, ValueError) as error:
+                reason = str(error) if isinstance(error, ValueError) else "Could not create browser starter files."
+                raise WorkflowBlock(reason) from error
+            if created:
+                self.storage.append_event(self.ctx, "starter_created", "Created " + ", ".join(created) + ".")
+        await self.prepare_test_environment(state)
         feature = state["features"][state["index"]]
-        return {
-            "spec": state["spec"],
-            "feature": feature,
-            "taskFeature": {
-                "title": feature["title"],
-                "description": "\n".join(feature["criteria"]),
-                "number": state["index"] + 1,
-                "total": len(state["features"]),
-            },
-            "execution": state.get("execution"),
-            "assessment": state.get("assessment"),
-            "environment": state.get("environment"),
-            "testRunner": state.get("test_runner"),
-            "existingTestFiles": [
-                file.path for file in self.storage.list_project_files(self.ctx) if is_test_file(file.path)
-            ],
-            "reviewFeedback": state.get("review_feedback"),
-            "clarification": state.get("clarification"),
-        }
-
-    async def tests(self, state):
-        await write_cases(self.run_agent, self.task(state))
+        paths = feature["testFiles"]
+        execution = state.get("execution") or {}
+        if execution.get("outcome") == "failed" and execution.get("testFile") in paths:
+            paths = [execution["testFile"]]
+        await self.generate_files(state, "tests", AgentRole.TESTER, paths, Tester(self.runtime).write_cases)
 
     async def check(self, state, phase: Phase):
+        await self.prepare_test_environment(state)
         self.storage.update_run(self.ctx, active_role=None)
-        try:
-            await prepare_environment(self.storage.project_dir(self.ctx), {},
-                                      timeout_seconds=self.settings.setup_timeout_seconds)
-            runner = test_runner_for_project(self.storage.project_dir(self.ctx))
-        except (EnvironmentError, TestRunnerError) as error:
-            return self.environment_failure(f"Environment setup before {phase} checks failed: {error}", state,
-                                            repairable=getattr(error, "repairable", True), return_to=phase.lower())
-        if runner.value != state["test_runner"]:
-            raise WorkflowBlock(
-                f"Test runner changed from {state['test_runner']} to {runner.value} after Tester authored the tests. "
-                "Keep one runner for the current feature."
+        feature = state["features"][state["index"]]
+        unavailable_imports = self.upcoming_implementation_files(state)
+        passed_files = []
+        failed_stylesheet = None
+        for path in feature["testFiles"]:
+            check = await run_checks(
+                self.storage, self.ctx, test_file=path, implementation_files=feature["implementationFiles"],
+                unavailable_imports=unavailable_imports,
             )
-        check = await run_checks(self.storage, self.ctx)
-        self.storage.append_event(
-            self.ctx,
-            "checks",
-            f"Feature {state['index'] + 1} {phase}: execution {check.id}, "
-            f"{check.passed} passed, {check.failed} failed ({check.outcome}).",
-        )
-        self.storage.update_run(self.ctx, checks={"build": "not_run", "tests": check.outcome})
+            self.storage.record_checks(self.ctx, check, feature_number=state["index"] + 1, phase=phase)
+            if check.outcome == "failed":
+                break
+            passed_files.append(path)
+        else:
+            css_paths = feature.get("cssFiles") or [
+                path for path in feature["implementationFiles"] if path.lower().endswith(".css")
+            ]
+            for stylesheet in css_paths:
+                css_result = await run_stylelint(self.storage, self.ctx, [stylesheet])
+                self.storage.record_checks(
+                    self.ctx, css_result, feature_number=state["index"] + 1, phase=phase, scope="CSS",
+                )
+                if phase == "Green" or css_result.outcome == "failed" or not passed_files:
+                    check = css_result
+                if css_result.outcome == "failed":
+                    failed_stylesheet = stylesheet
+                    break
         result = check.to_json()
+        if failed_stylesheet:
+            result["stylesheet"] = failed_stylesheet
+        result["passedTestFiles"] = passed_files
         result["log"] = check.log if len(check.log) <= 4000 else check.log[:500] + "\n…\n" + check.log[-3500:]
-        if check.outcome == "failed":
+        if (check.outcome == "failed" and check.command != STYLELINT_COMMAND
+                and not SYNTAX_FAILURE.match(result["log"])):
             package = missing_npm_package(result["log"])
             if package:
-                return {"execution": result, **self.environment_failure(
-                    f"Node checks cannot resolve npm package {package}.", state, return_to=phase.lower()
-                )}
+                raise PackageRequested(package)
         return {"execution": result}
 
-    async def red(self, state):
-        return await self.check(state, "Red")
+    async def check_regression(self, state):
+        checked_features = state["features"][:state["index"] + 1]
+        if (any(feature.get("testFiles") for feature in checked_features)
+                or any(is_test_file(file.path) for file in self.storage.list_project_files(self.ctx))):
+            suite = await run_checks(self.storage, self.ctx)
+            if suite.outcome == "failed" and not suite.timed_out and suite.exit_code is not None:
+                failed_path = re.match(r"not ok - ([^:\n]+):", suite.log)
+                earlier_tests = {
+                    path for feature in state["features"][:state["index"]]
+                    for path in feature.get("testFiles", [])
+                }
+                passed_baseline = any(
+                    previous.id < suite.id and previous.test_file is None
+                    and previous.outcome == "passed" and previous.command.startswith("node --permission")
+                    for previous in self.storage.list_check_executions(self.ctx)
+                )
+                failed_existing_test = (
+                    failed_path and failed_path.group(1) in state.get("existing_files", [])
+                    and passed_baseline
+                )
+                if failed_path and (failed_path.group(1) in earlier_tests or failed_existing_test):
+                    self.storage.record_checks(
+                        self.ctx, suite, feature_number=state["index"] + 1, phase="Regression",
+                    )
+                    return {"execution": {
+                        **suite.to_json(), "testFile": failed_path.group(1), "regression": True,
+                        "log": suite.log if len(suite.log) <= 4000 else suite.log[:500] + "\n…\n" + suite.log[-3500:],
+                    }}
+            self.record_regression(state, suite)
+        css_paths = [file.path for file in self.storage.list_project_files(self.ctx) if file.path.lower().endswith(".css")]
+        if css_paths:
+            suite = await run_stylelint(self.storage, self.ctx, css_paths)
+            self.record_regression(state, suite)
 
-    async def green(self, state):
-        return await self.check(state, "Green")
+    def record_regression(self, state, suite):
+        scope = "CSS" if suite.command == STYLELINT_COMMAND else None
+        self.storage.record_checks(self.ctx, suite, feature_number=state["index"] + 1, phase="Regression", scope=scope)
+        if suite.outcome == "failed":
+            failure = next((line.strip() for line in suite.log.splitlines()
+                            if line.lstrip().startswith("not ok ")), suite.log.split("\n", 1)[0])
+            raise WorkflowBlock(
+                f"Project regression check {suite.id} failed after the feature tests passed. "
+                f"Resolve the suite failure and retry. {failure[:500]}"
+            )
 
     @staticmethod
     def route_assessment(assessment: Assessment, state: State, phase: Phase) -> tuple[Route, Assessment]:
@@ -317,11 +339,8 @@ class TDDRun:
         decision = assessment.decision
         if decision in (Decision.BLOCKED, Decision.UNKNOWN):
             return "pause", assessment
-        if decision == Decision.TEST_INVALID:
+        if decision in (Decision.TEST_INVALID, Decision.HARNESS_DEFECT):
             return "tests", assessment
-        if phase == "Green" and decision == Decision.EXPECTED_FAILURE:
-            assessment = Assessment(decision=Decision.IMPLEMENTATION_DEFECT, reason=assessment.reason)
-            decision = assessment.decision
         if phase == "Red" and decision == Decision.ALREADY_PASSING and TDDRun.passed(state):
             return "advance", assessment
         if (
@@ -338,34 +357,79 @@ class TDDRun:
 
     def missing_implementation(self, state):
         """Identify an absent project module without confusing it with a missing npm package."""
-        log = state["execution"].get("log", "")
-        missing = re.search(r"Cannot find module ['\"](\./[^'\"]+)['\"]", log)
-        if not missing:
-            missing = re.search(
-                r"Cannot find module ['\"](/[^'\"]+\.(?:js|cjs|mjs))['\"]", log,
-            )
+        check = state["execution"]
+        log = check.get("log", "")
+        missing = re.search(r"Cannot find module ['\"]((?:\.\.?/|/)[^'\"]+)['\"]", log)
         if not missing:
             return None
-        project_root = self.storage.project_dir(self.ctx).resolve()
-        missing_path = missing.group(1)
+        root = self.storage.project_dir(self.ctx).resolve()
+        # CommonJS resolves relative to the importing file, which may itself be
+        # an implementation module. ESM diagnostics usually give an absolute path.
+        importer = re.search(r"Require stack:\s*- ([^\n]+)", log)
+        source = importer.group(1).strip() if importer else check.get("testFile")
+        directory = (root / source).parent if source else root
         try:
-            project_path = (Path(missing_path).relative_to(project_root).as_posix()
-                            if missing_path.startswith("/") else missing_path.removeprefix("./"))
-            target = resolve_project_path(project_root, project_path)
-        except (ValueError, InvalidPathError):
+            target = (directory / missing.group(1)).resolve()
+            project_path = target.relative_to(root).as_posix()
+        except (OSError, ValueError):
             return None
-        named_modules = {name.removeprefix("./") for name in re.findall(r"[\w./-]+\.(?:js|cjs|mjs)\b", state["spec"])}
+        planned = state["features"][state["index"]].get("implementationFiles")
+        if planned is None:  # Historical feature records only named modules in the spec.
+            planned = [name.removeprefix("./") for name in re.findall(r"[\w./-]+\.(?:js|cjs|mjs)\b", state["spec"])]
         if (not target.exists() and not is_test_file(project_path)
                 and not project_path.startswith("node_modules/")
-                and (not named_modules or project_path in named_modules)):
+                and (not planned or project_path in planned)):
             return project_path
         return None
 
+    @staticmethod
+    def upcoming_implementation_files(state: State) -> set[str]:
+        available = {
+            path for feature in state["features"][:state["index"] + 1]
+            for path in feature.get("implementationFiles", [])
+        }
+        available.update(state.get("existing_files", []))
+        return {
+            path for feature in state["features"][state["index"] + 1:]
+            for path in feature.get("implementationFiles", [])
+        } - available
+
     async def assess(self, state: State, phase: Phase):
         check = state["execution"]
-        missing = self.missing_implementation(state) if check["outcome"] == "failed" and not check["timedOut"] else None
-        syntax = re.search(r"\[runChecks\] Syntax error in (test|implementation) file: ([^\n]+)", check.get("log", ""))
-        if syntax:
+        syntax = SYNTAX_FAILURE.match(check.get("log", ""))
+        missing = None
+        css_check = check.get("command") == STYLELINT_COMMAND
+        if not css_check and not syntax and check["outcome"] == "failed" and not check["timedOut"]:
+            missing = self.missing_implementation(state)
+        diagnosis_role = None
+        viability_repair = TEST_HARNESS_CONTRACT_MARKER in check.get("log", "")
+        if css_check:
+            reason = check["log"]
+            if check["exitCode"] is None:
+                decision = Decision.BLOCKED
+            elif self.passed(state):
+                decision = Decision.ALREADY_PASSING
+            else:
+                decision = Decision.EXPECTED_FAILURE if phase == "Red" else Decision.IMPLEMENTATION_DEFECT
+            assessment = Assessment(decision=decision, reason=reason)
+        elif viability_repair:
+            detail = next((line.strip() for line in check["log"].splitlines()
+                           if TEST_HARNESS_CONTRACT_MARKER in line), TEST_HARNESS_CONTRACT_MARKER)
+            assessment = Assessment(decision=Decision.TEST_INVALID, reason=detail[:500])
+        elif check.get("command") == IMPORT_SCOPE_CHECK:
+            assessment = Assessment(decision=Decision.TEST_INVALID, reason=check["log"])
+        elif check.get("testFile") and check["exitCode"] == 0 and check["passed"] == 0:
+            assessment = Assessment(
+                decision=Decision.TEST_INVALID, reason=f"No test passed in {check['testFile']}.",
+            )
+        elif syntax and check.get("testFile") and syntax.group(2) not in {
+            check["testFile"], *state["features"][state["index"]]["implementationFiles"],
+        }:
+            assessment = Assessment(
+                decision=Decision.BLOCKED,
+                reason=f"Syntax error in {syntax.group(2)} is outside this repair's planned targets.",
+            )
+        elif syntax:
             assessment = Assessment(
                 decision=(Decision.TEST_INVALID if syntax.group(1) == "test" else
                           Decision.EXPECTED_FAILURE if phase == "Red" else Decision.IMPLEMENTATION_DEFECT),
@@ -377,181 +441,414 @@ class TDDRun:
                 reason=f"The required implementation module {missing} has not been created.",
             )
         else:
-            assessment = await assess_execution(self.run_agent, self.task(state), phase)
+            task = {**self.feature_input(state), "execution": check, "clarification": state.get("clarification")}
+            if unavailable := self.upcoming_implementation_files(state):
+                task["laterImplementationFiles"] = sorted(unavailable)
+            task["harness"] = DIAGNOSIS_HARNESS_CONTEXT
+            if path := check.get("testFile"):
+                files = FileTools(ToolScope(self.storage, self.ctx, AgentRole.TESTER))
+                test_content = files.read_file(path)
+                task["test"] = {"path": path, "content": test_content[:MAX_FILE_CONTEXT_CHARS]}
+                if len(test_content) > MAX_FILE_CONTEXT_CHARS:
+                    task["test"]["truncated"] = True
+            diagnosis_role = AgentRole.TESTER
+            assessment = await Tester(self.runtime).assess_execution(
+                task, phase=phase, task_record=self.task_record(state),
+            )
+            viability_repair = phase == "Red" and assessment.decision == Decision.HARNESS_DEFECT
         route, assessment = self.route_assessment(assessment, state, phase)
         # A failed test hook can be an incomplete test setup. Give the Tester
         # one chance to repair it; an ordinary requirement blocker still pauses.
-        if (phase == "Red" and route == "pause"
+        if (phase == "Red" and route == "pause" and not syntax
                 and assessment.decision == Decision.BLOCKED
                 and state["execution"]["outcome"] == "failed"
                 and not state["execution"]["timedOut"]
                 and "failureType: 'hookFailed'" in state["execution"].get("log", "")
                 and self.run_record().repair_count == 0):
             route = "tests"
-        if route == "tests" or (route == "code" and phase == "Green"):
-            used = self.run_record().repair_count
-            if used >= self.settings.max_repairs:
+        viability_update = None
+        if viability_repair:
+            # A harness defect diagnosed during Red goes
+            # back to Tester without spending repair budget: the Tester is
+            # fixing its own loading, not the implementation. Cap rewrites per
+            # feature so a harness that cannot be made viable pauses the run.
+            counts = dict(state.get("viability_repairs") or {})
+            used = counts.get(state["index"], 0)
+            if route == "tests" and used >= MAX_VIABILITY_REPAIRS_PER_FEATURE:
+                route = "pause"
+                assessment = Assessment(
+                    decision=Decision.BLOCKED,
+                    reason=f"Test harness could not be made viable after {MAX_VIABILITY_REPAIRS_PER_FEATURE} attempts. " + assessment.reason,
+                )
+            elif route == "tests":
+                counts[state["index"]] = used + 1
+                viability_update = counts
+        elif route == "tests" or (route == "code" and phase == "Green"):
+            record = self.run_record()
+            used = record.repair_count
+            # Legacy run records (and test doubles) may predate the field.
+            feature_counts = getattr(record, "feature_repair_counts", None) or {}
+            used_feature = feature_counts.get(state["index"], 0)
+            if used >= self.settings.max_repairs or used_feature >= self.settings.max_repairs_per_feature:
                 route = "pause"
                 assessment = Assessment(
                     decision=Decision.BLOCKED, reason="Repair budget exhausted. " + assessment.reason
                 )
             else:
-                self.storage.update_run(self.ctx, repair_count=used + 1)
+                feature_counts = {**feature_counts, state["index"]: used_feature + 1}
+                self.storage.update_run(self.ctx, repair_count=used + 1, feature_repair_counts=feature_counts)
         self.storage.append_event(
             self.ctx,
             "diagnosis",
             f"Execution {state['execution']['id']}: {assessment.decision.value} — {assessment.reason}",
-            role=AgentRole.TESTER,
+            role=diagnosis_role,
         )
-        return {"assessment": assessment.model_dump(mode="json"), "route": route}
+        result = {"assessment": assessment.model_dump(mode="json"), "route": route}
+        if viability_update is not None:
+            result["viability_repairs"] = viability_update
+        return result
 
     @staticmethod
     def passed(state):
         check = state["execution"]
         return check["outcome"] == "passed" and check["passed"] > 0
 
-    async def red_review(self, state):
-        return await self.assess(state, "Red")
+    def task_record(self, state):
+        """Build durable task metadata separately from the agent's model input."""
+        feature = state["features"][state["index"]]
+        return TaskRecord(
+            plan=state["spec"],
+            feature=TaskFeature(
+                title=feature["title"], description="\n".join(feature["criteria"]),
+                number=state["index"] + 1, total=len(state["features"]),
+            ),
+            repair=(state.get("assessment") or {}).get("decision") in (
+                Decision.TEST_INVALID, Decision.HARNESS_DEFECT, Decision.IMPLEMENTATION_DEFECT,
+            ),
+            previous_failure=(state.get("execution") or {}).get("log"),
+        )
 
-    async def diagnose(self, state):
-        return await self.assess(state, "Green")
+    async def implement(self, state):
+        await self.prepare_test_environment(state)
+        feature = state["features"][state["index"]]
+        paths = feature["implementationFiles"]
+        execution = state.get("execution") or {}
+        if state.get("phase") == "Green" and execution.get("outcome") == "failed":
+            syntax = SYNTAX_FAILURE.match(execution.get("log", ""))
+            if syntax and syntax[1] == "implementation" and syntax[2] in paths:
+                paths = [syntax[2]]
+            elif execution.get("command") == STYLELINT_COMMAND:
+                stylesheet = execution.get("stylesheet")
+                paths = ([stylesheet] if stylesheet in paths else
+                         [path for path in paths if path.lower().endswith(".css")] or paths)
+            elif execution.get("testFile"):
+                paths = [path for path in paths if not path.lower().endswith(".css")] or paths
+        await self.generate_files(
+            state, "code", AgentRole.CODER, paths, Coder(self.runtime).implement,
+        )
 
-    async def code(self, state):
-        await implement(self.run_agent, self.task(state))
+    async def generate_files(self, state, step, role, paths, generate):
+        files = FileTools(ToolScope(self.storage, self.ctx, role))
+        feature = state["features"][state["index"]]
+        start = state.get("file_index", 0)
+        for index, path in enumerate(paths[start:], start=start):
+            checkpoint = {**state, "file_index": index}
+            while True:
+                self.save_checkpoint(step, checkpoint)
+                attempt = {**checkpoint}
+                rejected = checkpoint.get("rejected_stylesheet") or {}
+                if rejected.get("stylesheet") == path:
+                    attempt["execution"] = rejected
+                try:
+                    await generate(
+                        self.file_input(attempt, files, feature, path),
+                        apply_output=partial(self.write_output, files, path, attempt),
+                        task_record=self.task_record(attempt),
+                    )
+                    break
+                except RejectedStylesheet as error:
+                    # The original file remains in place. Retry this target, then continue the planned files.
+                    assessment = await self.assess({**attempt, "execution": error.execution}, "Green")
+                    checkpoint.update(assessment=assessment["assessment"], rejected_stylesheet=error.execution)
+                    if assessment["route"] != "code":
+                        self.save_checkpoint(step, checkpoint)
+                        raise WorkflowBlock(assessment["assessment"]["reason"]) from None
 
-    async def advance(self, state):
+    def file_input(self, state, files, feature, target_path):
+        task = self.feature_input(state)
+        role = files.scope.role
+        remaining = MAX_FILE_CONTEXT_CHARS
+
+        def snapshot(path):
+            nonlocal remaining
+            try:
+                location = authorize_read(role, files.scope.project_dir, path)
+                content = files.read_file(path) if location.exists() else None
+            except (OSError, ValueError) as error:
+                raise WorkflowBlock(f"Cannot read planned file {path}.") from error
+            if content is not None and len(content) > remaining:
+                return FileSnapshot(path=path, content=None, omitted="Input size limit; use readFile.").model_dump(exclude_none=True)
+            if content is not None:
+                remaining -= len(content)
+            return FileSnapshot(path=path, content=content).model_dump(exclude={"omitted"})
+
+        task["target"] = snapshot(target_path)
+        related = [*feature.get("relatedFiles", []), *feature["testFiles"], *feature["implementationFiles"]]
+        if role == AgentRole.CODER:
+            execution = state.get("execution") or {}
+            regression_path = execution.get("testFile") if execution.get("regression") else None
+            test_paths = [*feature["testFiles"], *([regression_path] if regression_path else [])]
+            task["tests"] = [snapshot(path) for path in dict.fromkeys(test_paths)]
+            related = [path for path in related if path not in feature["testFiles"]]
+            if state.get("browser_starter"):
+                related.extend(BROWSER_STARTER_FILES)
+        elif unavailable := self.upcoming_implementation_files(state):
+            task["laterImplementationFiles"] = sorted(unavailable)
+        task["relatedFiles"] = [
+            snapshot(path) for path in dict.fromkeys(related)
+            if path != target_path and can_read(role, path)
+        ]
+        if packages := self.storage.approved_packages(self.ctx):
+            task["approvedPackages"] = packages
+        if self.test_packages:
+            task["testPackages"] = self.test_packages
+            if role == AgentRole.TESTER and self.test_packages.get("jsdom"):
+                # The loader content is conveyed by path, not file content:
+                # Tester may read only test files and package.json, so it
+                # cannot read the loader itself; the prompt carries its API.
+                task["testLoader"] = TEST_LOADER_PATH
+        if execution := state.get("execution"):
+            task["execution"] = {
+                key: execution[key] for key in
+                ("testFile", "stylesheet", "passedTestFiles", "command", "outcome", "exitCode", "timedOut", "passed", "failed", "log")
+                if key in execution
+            }
+            if execution.get("regression"):
+                task["execution"]["regression"] = True
+        if state.get("assessment"):
+            task["assessment"] = state["assessment"]
+        if state.get("clarification"):
+            task["clarification"] = state["clarification"]
+        return task
+
+    async def write_output(self, files, path, state, result, written_paths):
+        if path.lower().endswith(".css"):
+            check = await run_stylelint(self.storage, self.ctx, [path], candidate=result.content)
+            self.storage.record_checks(self.ctx, check, feature_number=state["index"] + 1,
+                                       phase="Before write", scope="CSS")
+            if check.outcome != "passed":
+                raise RejectedStylesheet({**check.to_json(), "stylesheet": path})
+        try:
+            files.write_file(path, result.content)
+        except (OSError, ValueError) as error:
+            raise WorkflowBlock(f"Could not write planned file {path}.") from error
+        written_paths.append(path)
+        role = files.scope.role
+        self.storage.append_event(self.ctx, "tool_result", f"{role.value} → writeFile: completed", role=role)
+
+    def advance(self, state):
         self.storage.append_event(self.ctx, "feature_completed", state["features"][state["index"]]["title"])
         return {"index": state["index"] + 1, "assessment": {}, "execution": {}}
 
-    async def acceptance(self, state):
-        project = self.storage.project_dir(self.ctx)
-        files = self.storage.list_project_files(self.ctx)
-        contents = {}
-        remaining = MAX_REVIEW_TOTAL_CHARS
-        for file in files:
-            if remaining <= 0:
-                break
-            path = project / file.path
-            if file.size > MAX_REVIEW_FILE_CHARS or path.is_symlink():
-                continue
-            try:
-                content = path.read_text(encoding="utf-8")
-            except (OSError, UnicodeError):
-                continue
-            if len(content) <= remaining:
-                contents[file.path] = content
-                remaining -= len(content)
-        review = await review_project(self.run_agent, {
-            "request": self.run_record().input.to_json(),
-            "spec": state["spec"], "features": state["features"],
-            "files": [file.path for file in files],
-            "fileContents": contents,
-            "environment": state.get("environment_result"),
-            "checks": [check.to_json() for check in self.storage.list_check_executions(self.ctx)],
-        })
-        self.storage.append_event(self.ctx, "acceptance", f"{review.decision.value}: {review.reason}", role=AgentRole.ARCHITECT)
-        if review.decision == ReviewDecision.APPROVE:
-            return {"review": review.model_dump(mode="json"), "route": "advance"}
-        used = self.run_record().repair_count
-        if review.decision == ReviewDecision.BLOCKED or used >= self.settings.max_repairs:
-            reason = review.reason if review.decision == ReviewDecision.BLOCKED else "Repair budget exhausted. " + review.reason
-            return {"route": "pause", "assessment": {"reason": reason}}
-        self.storage.update_run(self.ctx, repair_count=used + 1)
-        target = {
-            ReviewDecision.REVISE_PLAN: "plan",
-            ReviewDecision.REVISE_CODE: "code",
-            ReviewDecision.REVISE_TESTS: "tests",
-        }[review.decision]
-        return {"route": target, "index": 0 if target == "plan" else len(state["features"]) - 1,
-                "review_feedback": review.reason}
-
-    async def report(self, status, summary):
-        model = GatewayModel(
-            gateway=self.gateway, provider=self.provider, storage=self.storage, context=self.ctx, role="coordinator"
-        )
-        evidence = {"summary": summary, "request": self.run_record().input.description}
-        report = await report_result(model, status, evidence, self.settings.agent_timeout_seconds)
-        self.storage.append_event(self.ctx, status, report, role="coordinator")
-        return report
-
     async def pause(self, state, *, retry_node=None, reason=None):
         reason = reason or state["assessment"]["reason"]
-        self.storage.append_event(self.ctx, "blocked", reason, role="coordinator")
-        self.storage.update_run(
-            self.ctx,
-            status="blocked",
-            active_role=None,
-            error=reason,
-            continuation={**state, "resume_node": retry_node or state.get("retry_node") or "plan"},
-            coordinator_report=reason,
+        self.storage.block_run(
+            self.ctx, reason, {**state, "resume_node": retry_node or "plan"},
         )
 
     async def finish(self, state):
         self.storage.package_run(self.ctx)
-        report = await self.report(
-            "completed",
-            f"Completed all {len(state['features'])} planned features. All required tests passed.",
-        )
-        self.storage.update_run(
-            self.ctx, status="completed", active_role=None, continuation=None, coordinator_report=report
-        )
+        summary = f"Completed all {len(state['features'])} planned features. All required tests passed."
+        report = await self.summarize_completion(summary)
+        self.storage.complete_run(self.ctx, report)
 
-    def checkpoint_node(self, name):
-        async def execute_node(state):
-            # Save the input to the actual step, not the last emitted graph snapshot.
-            # A provider failure can then retry this step after a process restart.
-            self.checkpoint = {**state, "resume_node": name}
-            self.storage.update_run(self.ctx, continuation=self.checkpoint)
-            result = getattr(self, name)(state)
-            return await result if inspect.isawaitable(result) else result
-        return execute_node
+    async def summarize_completion(self, summary):
+        """Report completion with a deterministic fallback."""
+        prompt = (
+            "Coordinator report. Briefly report the successful completion in the user's language."
+        )
+        evidence = {"status": "completed", "summary": summary, "request": self.run_record().input.description}
+        try:
+            response = await self.runtime.execute(
+                "coordinator", Coordinator.SYSTEM_PROMPT, evidence,
+                instructions=prompt,
+            )
+            return response.output.strip() or summary
+        except (LLMError, AgentBudgetExceeded, TimeoutError):
+            return summary
+
+    def save_checkpoint(self, name, state):
+        # Save the exact substep so an interrupted call can resume without replaying work.
+        self.checkpoint = {**state, "resume_node": name}
+        self.storage.update_run(self.ctx, continuation=self.checkpoint)
+
+    async def run_step(self, name, state, operation, *args):
+        self.save_checkpoint(name, state)
+        return await operation(state, *args)
+
+    async def plan(self, state: State) -> Command[Literal["tests", "__end__"]]:
+        step = state.get("resume_node")
+        if step == "plan" or not state.get("features"):
+            result = await self.run_step("plan", state, self.specify)
+            return Command(update={**result, "resume_node": ""}, goto="tests")
+
+        progress = self.advance(state) if step == "advance" else {}
+        state = {**state, **progress}
+        if state["index"] < len(state["features"]):
+            return Command(update={**progress, "resume_node": ""}, goto="tests")
+
+        await self.run_step("finish", state, self.finish)
+        return Command(goto=END)
+
+    async def tests(self, state: State) -> dict:
+        await self.run_step("tests", state, self.write_tests)
+        return {"phase": "Red", "resume_node": "", "file_index": 0}
+
+    async def code(self, state: State) -> dict:
+        await self.run_step("code", state, self.implement)
+        return {"phase": "Green", "resume_node": "", "file_index": 0, "rejected_stylesheet": {}}
+
+    async def verify(self, state: State) -> Command[Literal["tests", "code", "plan", "__end__"]]:
+        step = state.get("resume_node")
+        # Existing continuations stored the phase in the substep name.
+        if step in {"red", "red_review"}:
+            phase = "Red"
+        elif step in {"green", "diagnose", "regression_diagnose"}:
+            phase = "Green"
+        elif step == "regression":
+            phase = state.get("phase", "Green")
+        else:
+            phase = state["phase"]
+        state = {**state, "phase": phase}
+        result = {}
+        if step not in {"red_review", "diagnose", "regression_diagnose"}:
+            result = await self.run_step(phase.lower(), state, self.check, phase)
+        checked = {**state, **result}
+        if step == "regression_diagnose":
+            route = "regression_diagnose"
+        elif (phase == "Red" and not state["features"][state["index"]]["testFiles"]
+              and state["features"][state["index"]].get("cssFiles")
+              and checked["execution"]["exitCode"] is not None):
+            # CSS lint establishes validity, not whether requested styling has
+            # been implemented. A CSS-only feature always needs one Coder turn.
+            route = "code"
+        elif phase == "Green" and self.passed(checked):
+            route = "advance"
+        else:
+            diagnosis = "red_review" if phase == "Red" else "diagnose"
+            assessment = await self.run_step(diagnosis, checked, self.assess, phase)
+            route = assessment.pop("route")
+            result.update(assessment)
+
+        if route == "pause":
+            await self.pause({**state, **result})
+            return Command(goto=END)
+        if route == "advance":
+            # On retry, verify the current files again before running the suite.
+            regression = await self.run_step("regression", checked, self.check_regression)
+            if regression:
+                checked = {**checked, **regression}
+                route = "regression_diagnose"
+        if route == "regression_diagnose":
+            assessment = await self.run_step("regression_diagnose", checked, self.assess, "Green")
+            regression_route = assessment.pop("route")
+            if regression_route != "code":
+                await self.pause({**checked, **assessment}, reason=assessment["assessment"]["reason"])
+                return Command(goto=END)
+            return Command(update={**result, **checked, **assessment, "phase": "Green", "resume_node": ""}, goto="code")
+        if route == "advance":
+            return Command(update={**result, "resume_node": "advance"}, goto="plan")
+        return Command(update={**result, "resume_node": ""}, goto=route)
+
+    @staticmethod
+    def resume_at(state):
+        step = state.get("resume_node", "plan")
+        if step in {"red", "green", "red_review", "diagnose", "regression", "regression_diagnose"}:
+            return "verify"
+        if step in {"tests", "code"}:
+            return step
+        return "plan"
 
     def build_graph(self):
-        """Declare the TDD steps and their evidence-based transitions."""
         graph = StateGraph(State)
-        nodes = ("plan", "environment_gate", "architecture", "environment", "environment_fix", "tests", "red", "red_review", "code", "green", "diagnose", "advance", "acceptance", "pause", "finish")
-        for name in nodes:
-            graph.add_node(name, self.checkpoint_node(name))
-        graph.add_conditional_edges(START, lambda state: state.get("resume_node", "plan"), list(nodes))
-        graph.add_edge("plan", "environment_gate")
-        graph.add_conditional_edges("environment_gate", lambda s: s["route"])
-        graph.add_edge("architecture", "environment")
-        graph.add_conditional_edges("environment", lambda s: s["route"])
-        graph.add_edge("environment_fix", "environment")
-        graph.add_edge("tests", "red")
-        graph.add_conditional_edges("red", lambda s: s["route"] if s["route"] in {"architecture", "environment_fix", "pause"} else "red_review")
-        graph.add_conditional_edges("red_review", lambda s: s["route"])
-        graph.add_edge("code", "green")
-        graph.add_conditional_edges("green", lambda s: s["route"] if s["route"] in {"architecture", "environment_fix", "pause"} else ("advance" if self.passed(s) else "diagnose"))
-        graph.add_conditional_edges("diagnose", lambda s: s["route"])
-        graph.add_conditional_edges(
-            "advance", lambda s: "tests" if s["index"] < len(s["features"]) else "acceptance"
-        )
-        graph.add_conditional_edges("acceptance", lambda s: "finish" if s["route"] == "advance" else s["route"])
-        graph.add_edge("pause", END)
-        graph.add_edge("finish", END)
+        graph.add_node("plan", self.plan)
+        graph.add_node("tests", self.tests)
+        graph.add_node("code", self.code)
+        graph.add_node("verify", self.verify)
+        graph.add_conditional_edges(START, self.resume_at, ["plan", "tests", "code", "verify"])
+        graph.add_edge("tests", "verify")
+        graph.add_edge("code", "verify")
         return graph.compile()
+
+    def initial_state(self):
+        saved = self.run_record().continuation or {}
+        state = {"index": 0, "resume_node": "plan", **saved}
+        if state.get("features"):
+            state["features"] = [
+                {
+                    **{key: value for key, value in feature.items() if key not in {"implementTogether", "browserChecks"}},
+                    **({"cssFiles": feature["browserChecks"].get("stylesheets", [])}
+                       if "browserChecks" in feature and "cssFiles" not in feature else {}),
+                }
+                for feature in state["features"]
+            ]
+        step = state["resume_node"]
+        if step in {"environment_gate", "architecture", "environment", "environment_fix"}:
+            step = state.get("environment_return") or "tests"
+        pending = (state.get("features") or [])[state["index"]:]
+        evidence = state.get("execution") or {}
+        if needs_file_plan(pending):
+            step = "plan"
+        elif pending and not evidence.get("testFile") and evidence.get("command") != STYLELINT_COMMAND:
+            # Older suite-only evidence cannot justify a scoped repair or advance.
+            if step in {"red_review", "diagnose", "advance"} or (evidence and step in {"tests", "code"}):
+                green = step in {"diagnose", "advance"} or state.get("phase") == "Green"
+                step = "green" if green else "red"
+                state["file_index"] = 0
+        state["resume_node"] = step
+        return state
 
     async def execute(self):
         graph = self.build_graph()
-        initial = self.run_record().continuation or {"index": 0}
+        initial = self.initial_state()
         self.storage.update_run(self.ctx, status="running", error=None)
         result = initial
         graph_step_budget = self.settings.max_features + self.settings.max_repairs + 3
         config = {"recursion_limit": GRAPH_STEPS_PER_FEATURE_OR_REPAIR * graph_step_budget}
         try:
+            if approved := initial.get("approved_package"):
+                package, version = approved
+                packages = {**self.storage.approved_packages(self.ctx), package: version}
+                await install_approved_packages(
+                    self.storage.project_dir(self.ctx), packages,
+                    test_packages=self.fixed_test_packages(initial),
+                    timeout_seconds=self.settings.setup_timeout_seconds,
+                )
+                self.storage.save_approved_packages(self.ctx, packages)
+                initial.pop("approved_package")
+                self.storage.append_event(self.ctx, "package_installed", f"Installed approved package {package}@{version}.")
             async for snapshot in graph.astream(
                 initial, config, stream_mode="values", version="v1"
             ):
                 result = snapshot
             if self.run_record().status == "blocked":
                 return
-        except (WorkflowBlock, AgentBudgetExceeded, OutputParserException) as error:
+        except PackageRequested as request:
+            checkpoint = self.checkpoint or initial
+            name = request.package
             reason = (
-                str(error)
-                if isinstance(error, (WorkflowBlock, AgentBudgetExceeded))
-                else "The agent returned an unreadable plan or diagnosis."
+                f"Extra npm package requested: {name}. "
+                f"Reply with approve {name}@<version> or decline {name}."
             )
+            await self.pause(
+                {**checkpoint, "requested_package": name},
+                retry_node=checkpoint["resume_node"], reason=reason,
+            )
+        except PackageInstallError as error:
+            checkpoint = self.checkpoint or initial
+            await self.pause(checkpoint, retry_node=checkpoint["resume_node"], reason=str(error))
+        except (WorkflowBlock, AgentExecutionError, AgentBudgetExceeded) as error:
+            reason = str(error)
             checkpoint = self.checkpoint or result
             await self.pause(checkpoint, reason=reason, retry_node=checkpoint.get("resume_node"))
         except LLMError as error:
@@ -568,8 +865,7 @@ class TDDRun:
                 if isinstance(error, LLMError) or type(error) is ValueError
                 else f"Workflow stopped ({type(error).__name__})."
             )
-            self.storage.update_run(self.ctx, status="failed", error=reason[:500], active_role=None)
-            self.storage.append_event(self.ctx, "failed", reason[:500])
+            self.storage.fail_run(self.ctx, reason[:500])
 
 
 class TDDWorkflow:

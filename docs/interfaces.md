@@ -35,6 +35,7 @@ include `/runs/{runId}`. Those IDs are checked against the caller's scope.
 | `POST /api/workspaces` | Create a project workspace | Allocate an ID, metadata, and root directory; return workspace summary |
 | `GET /api/workspaces` | Populate workspace selector | Return available workspace summaries |
 | `GET /api/workspaces/{workspaceId}` | Open a workspace | Return workspace metadata after access validation |
+| `DELETE /api/workspaces/{workspaceId}` | Remove a workspace | Permanently remove its project, run history, and packaged downloads, then close its preview. Returns `204`, or `409 WORKSPACE_BUSY` during queued or running generation. |
 | `GET /api/workspaces/{workspaceId}/runs` | View generation history | Return run summaries for this workspace |
 | `GET /api/workspaces/{workspaceId}/runs/{runId}` | View a generation result | Return status, active role, failure information, latest build/test summary, and usage totals |
 | `POST /api/workspaces/{workspaceId}/runs/{runId}/stop` | Stop the selected run | Cancel queued or running work and return the run detail. Generated files remain available. A terminal run is returned unchanged. |
@@ -79,6 +80,10 @@ empty content, invalid roles, and invalid keys return `400 INVALID_INPUT`.
 No system-role input or tool definitions are accepted. The Coordinator supplies the system instruction and server-scoped tools. A run ID must belong to the selected workspace. A successful start or resume returns its run ID and status. API key submissions are never echoed,
 saved to env files, or added to history. A key being configured does not prove
 the selected provider accepts it; that is checked on the first chat request.
+With a workspace selected, the Coordinator can list current project files and
+read listed UTF-8 files up to 30,000 bytes each when answering file questions.
+The file tools are read-only and unavailable in General chat. They inspect the
+current project, which may have changed since a selected run completed.
 For Codex, `cliAvailable` means the executable can be found on the backend host,
 and `configured` means the local login-status command reports a ChatGPT login.
 These checks do not make a model request or prove provider acceptance. Missing
@@ -146,7 +151,7 @@ must URL-encode path segments. Error bodies always use:
 | `GET …/events?after=0` | Nonnegative integer event cursor | `{events: RunEvent[], nextCursor: number}`, 200 |
 | `GET …/files` | — | `ArtifactFile[]`, 200 |
 | `GET …/file?path=…` | URL-encoded project-relative file path | `FileContent`, 200 |
-| `GET …/download` | — | ZIP bytes, `Content-Type: application/zip`, attachment filename, 200 |
+| `GET …/download` | — | ZIP bytes, `Content-Type: application/zip`, workspace name as the attachment filename with a `.zip` extension, 200 |
 
 All suffixes above are relative to `/api`; `…` retains the workspace/run scope
 shown in the route inventory. Request bodies use `Content-Type: application/json`.
@@ -237,7 +242,7 @@ contract leaves a choice open, it decided as follows (details in the
 | Symlink escapes | A path that resolves outside the project returns `400 INVALID_PATH` |
 | Event cursor | Missing or empty `after` is 0 (as in MSW); values above 2^53 − 1 return 400 |
 | `mediaType` | Also distinguishes `.js`, `.css`, and `.md`; the frontend highlights by file name, so nothing changes visibly |
-| Event types | `queued`, `running`, `role_started`, `role_finished`, `feature_started`, `checks`, `repair`, `feature_completed`, `completed`, `failed`, `diagnosis`, `blocked`, and `tool_call` (one per MCP call) |
+| Event types | `queued`, `running`, `role_started`, `role_finished`, `feature_started`, `checks`, `repair`, `feature_completed`, `completed`, `failed`, `diagnosis`, `blocked`, and `tool_result` (successful agent file writes) |
 | Extra route | `GET /api/health` returns `{"status": "ok"}` for connectivity checks; the frontend does not use it |
 
 ## Agent MCP tools
@@ -281,28 +286,26 @@ to the workspace's `project/` folder and follows the
 | `listFiles` | `directory` string (default `"."`, the whole project) | `{"files": [{path, size}]}`, sorted by path; `size` in bytes; symlinks are skipped | Invalid `directory` |
 | `readFile` | `path` string | The file's text | Invalid path, role not allowed, file missing, larger than 200,000 bytes, or not UTF-8 |
 | `writeFile` | `path` string, `content` string | Text `Wrote <path> (<bytes> bytes).` Creates missing folders and replaces the whole file | Invalid path, role not allowed, content larger than 200,000 bytes, or the path is a folder |
-| `runChecks` | none | `{outcome, passed, failed, exitCode, timedOut, log}`: `outcome` is `"passed"` or `"failed"`, `exitCode` is `null` after a timeout, `log` is the last 4,000 characters of the output. The same execution is appended to `checks.json` (with the last 20,000 characters) | Role is not the Tester, no `*.test.js` file exists, or Node.js is missing |
+| `runChecks` | optional `path` naming one existing project test file | `{testFile, outcome, passed, failed, exitCode, timedOut, log}`: `outcome` is `"passed"` or `"failed"`, `exitCode` is `null` after a timeout, `log` is the last 4,000 characters of the output. The same execution is appended to `checks.json` (with the last 20,000 characters) | Role is not the Tester, no `*.test.js` file exists, or Node.js is missing |
 
-LangGraph records agent results directly in storage. `failed` in `runChecks` counts failed and cancelled tests.
+LangGraph records agent results directly in storage. `failed` in `runChecks` counts failed and cancelled tests. A file that exits successfully without registering a passing case also contributes one failure to the aggregate suite.
 
 ### `runChecks` command
 
-The agent cannot change the command:
+With a path, the runner executes that file directly. Registered `node:test` cases emit TAP. Omitting the path enumerates the workspace's test files and runs the same command in a fresh process for each file. Results are aggregated into one record with `testFile: null`. Each file must register at least one passing case.
 
 ```text
-node --permission --allow-fs-read=<project> --allow-fs-write=<project>
-     --test --test-isolation=none --test-reporter=tap "**/*.test.js"
+node --permission --allow-fs-read=<project> --test-reporter=tap ./path/to/example.test.js
 ```
 
 - Only `*.test.js` files run, not other names `node --test` accepts by default
   (`test/x.js`, `x-test.js`), which the Coder could write.
 - Node's permission model keeps the generated code inside `project/`: reading
   or writing elsewhere fails with `ERR_ACCESS_DENIED`, and starting other
-  programs is blocked. `--test-isolation=none` runs all files in one process
-  so the limits apply to every test.
-- The process gets only `PATH` as its environment, and is killed after the
-  timeout (60 seconds by default). When the agent is cancelled, the server and
-  `node` stop as well, and nothing is recorded.
+  programs is blocked. The same limits apply to every test process.
+- Each process gets only `PATH` as its environment. A suite shares one timeout
+  budget (60 seconds by default). When it runs out, the active process stops
+  and the result identifies the file. Cancellation also stops the active process.
 - Requires Node.js 22.13 or later.
 
 ### Results on the wire
@@ -328,6 +331,33 @@ from the requirements and the plan without reading the implementation
 repairs only the Coder changes code; tests stay as the specification. The server
 enforces these role and path permissions (`workspaces/permissions.py`), checking
 both the requested name and the real file behind any symlink.
+
+### DOM test loading contract
+
+The browser starter imports `init` from `app.js` and calls it with the `#app`
+element. Generated app code exports `init(mount)` and renders into that mount.
+`init` is a renderer, not a service factory. Other public functions are named
+exports of the same root `app.js` module; it may re-export feature modules.
+
+DOM tests load the app through the canonical loader at
+`test/helpers/loadApp.js`, provisioned by the backend with the `jsdom` test
+package. The loader creates a JSDOM document, installs it as the global
+document, imports the app module, waits for the app to mount into `#app`, and
+returns `{dom, window, document, app}` plus `closeApp` to restore globals.
+Call `closeApp(loaded)` with the complete result. DOM events come from
+`loaded.window.Event`. Each `loadApp` call has separate `localStorage`; use
+`reloadApp(loaded)` to close a page and open a new one with its storage copied.
+Tests should verify button effects through the DOM or storage rather than
+replacing ES module exports with spies.
+The loader raises a recognizable harness-contract error when tests try to
+replace module exports or call `closeApp` without the complete loaded object.
+The workflow routes that failure directly to Tester in Red or Green, without
+using a Coder repair. It allows two such corrections per feature before
+blocking the run for review.
+The Tester receives the loader path in its task (`testLoader`); the prompt
+carries the loader API because Tester may read only test files and
+`package.json`, not the loader itself. Tests can also pass the JSDOM document or mount directly to a renderer. Tester diagnoses loading failures from the test and execution results. See
+[coordinator-tdd.md](coordinator-tdd.md) for the routing rules.
 
 ## Internal backend responsibilities
 
