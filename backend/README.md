@@ -162,7 +162,11 @@ before test authoring. The default page loads `app.js` as an ES module.
 
 Planner lists CSS targets in `checks.stylesheets`. The backend installs pinned
 Stylelint as a fixed development dependency and checks CSS syntax in Red, Green,
-and regression. CSS-only features still receive a Coder turn because syntax
+and regression. A generated stylesheet is checked before the backend publishes
+it. Invalid output leaves the current file in place and retries the rejected
+stylesheet within the run's repair budget. When a Node test fails, a mixed
+feature's implementation repair leaves stylesheet targets out. CSS-only
+features still receive a Coder turn because syntax
 alone does not verify the requested design. Computed-style assertions are no
 longer generated. Check results are recorded in `checks.json`.
 

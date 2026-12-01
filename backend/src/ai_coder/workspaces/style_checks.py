@@ -2,6 +2,7 @@
 
 import json
 from datetime import datetime, timezone
+from tempfile import TemporaryFile
 
 from ai_coder.models import format_timestamp
 from ai_coder.workspaces.checks import _run_command
@@ -9,10 +10,14 @@ from ai_coder.workspaces.checks import _run_command
 STYLELINT_COMMAND = "Stylelint CSS check"
 STYLELINT_VERSION = "17.16.0"
 STYLELINT_SCRIPT = """
+import { readFileSync } from 'node:fs';
 import stylelint from 'stylelint';
 const files = JSON.parse(process.argv[1]);
 try {
-  const result = await stylelint.lint({ files, config: { rules: {} } });
+  const input = process.argv[2] === 'candidate'
+    ? { code: readFileSync(0, 'utf8'), codeFilename: files[0] }
+    : { files };
+  const result = await stylelint.lint({ ...input, config: { rules: {} } });
   const issues = result.results.flatMap(file =>
     file.warnings.map(warning => `${file.source}:${warning.line}:${warning.column} ${warning.text}`));
   console.log(issues.join('\\n') || (result.errored ? 'Stylelint rejected the CSS.' : 'CSS passed Stylelint.'));
@@ -29,13 +34,18 @@ try {
 """
 
 
-async def run_stylelint(storage, context, paths):
-    """Check project CSS without allowing a model to invent expected style values."""
+async def run_stylelint(storage, context, paths, *, candidate: str | None = None):
+    """Check stored CSS or a candidate for one file before it becomes part of the project."""
     project = storage.project_dir(context).resolve()
     started_at = format_timestamp(datetime.now(timezone.utc))
-    code, timed_out, output = await _run_command(
-        project, ["--input-type=module", "--eval", STYLELINT_SCRIPT, "--", json.dumps(sorted(set(paths)))], 30,
-    )
+    args = ["--input-type=module", "--eval", STYLELINT_SCRIPT, "--", json.dumps(sorted(set(paths)))]
+    if candidate is None:
+        code, timed_out, output = await _run_command(project, args, 30)
+    else:
+        with TemporaryFile() as source:
+            source.write(candidate.encode("utf-8"))
+            source.seek(0)
+            code, timed_out, output = await _run_command(project, [*args, "candidate"], 30, stdin=source)
     if code not in (0, 1) or timed_out:
         code = None
         output = f"Stylelint could not run. {output[-1000:]}"

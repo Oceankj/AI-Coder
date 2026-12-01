@@ -85,6 +85,7 @@ class State(TypedDict, total=False):
     spotify_enabled: bool
     existing_files: list[str]
     viability_repairs: dict
+    rejected_stylesheet: dict
 
 
 def needs_file_plan(features):
@@ -96,6 +97,12 @@ def needs_file_plan(features):
 
 class WorkflowBlock(Exception):
     """A recoverable condition that needs user input."""
+
+
+class RejectedStylesheet(WorkflowBlock):
+    def __init__(self, execution):
+        super().__init__(execution["log"])
+        self.execution = execution
 
 
 class TDDRun:
@@ -190,9 +197,9 @@ class TDDRun:
     def fixed_test_packages(self, state):
         packages = {}
         project_files = self.storage.list_project_files(self.ctx)
-        if (any(feature.get("cssFiles") or any(path.endswith(".css") for path in feature.get("implementationFiles", []))
+        if (any(feature.get("cssFiles") or any(path.lower().endswith(".css") for path in feature.get("implementationFiles", []))
                 for feature in state.get("features", []))
-                or any(file.path.endswith(".css") for file in project_files)):
+                or any(file.path.lower().endswith(".css") for file in project_files)):
             packages["stylelint"] = STYLELINT_VERSION
         if not (any(feature.get("testFiles") for feature in state.get("features", []))
                 or any(is_test_file(file.path) for file in project_files)):
@@ -244,6 +251,7 @@ class TDDRun:
         feature = state["features"][state["index"]]
         unavailable_imports = self.upcoming_implementation_files(state)
         passed_files = []
+        failed_stylesheet = None
         for path in feature["testFiles"]:
             check = await run_checks(
                 self.storage, self.ctx, test_file=path, implementation_files=feature["implementationFiles"],
@@ -255,16 +263,21 @@ class TDDRun:
             passed_files.append(path)
         else:
             css_paths = feature.get("cssFiles") or [
-                path for path in feature["implementationFiles"] if path.endswith(".css")
+                path for path in feature["implementationFiles"] if path.lower().endswith(".css")
             ]
-            if css_paths:
-                css_result = await run_stylelint(self.storage, self.ctx, css_paths)
+            for stylesheet in css_paths:
+                css_result = await run_stylelint(self.storage, self.ctx, [stylesheet])
                 self.storage.record_checks(
                     self.ctx, css_result, feature_number=state["index"] + 1, phase=phase, scope="CSS",
                 )
                 if phase == "Green" or css_result.outcome == "failed" or not passed_files:
                     check = css_result
+                if css_result.outcome == "failed":
+                    failed_stylesheet = stylesheet
+                    break
         result = check.to_json()
+        if failed_stylesheet:
+            result["stylesheet"] = failed_stylesheet
         result["passedTestFiles"] = passed_files
         result["log"] = check.log if len(check.log) <= 4000 else check.log[:500] + "\n…\n" + check.log[-3500:]
         if (check.outcome == "failed" and check.command != STYLELINT_COMMAND
@@ -303,7 +316,7 @@ class TDDRun:
                         "log": suite.log if len(suite.log) <= 4000 else suite.log[:500] + "\n…\n" + suite.log[-3500:],
                     }}
             self.record_regression(state, suite)
-        css_paths = [file.path for file in self.storage.list_project_files(self.ctx) if file.path.endswith(".css")]
+        css_paths = [file.path for file in self.storage.list_project_files(self.ctx) if file.path.lower().endswith(".css")]
         if css_paths:
             suite = await run_stylelint(self.storage, self.ctx, css_paths)
             self.record_regression(state, suite)
@@ -519,10 +532,17 @@ class TDDRun:
         await self.prepare_test_environment(state)
         feature = state["features"][state["index"]]
         paths = feature["implementationFiles"]
-        if state.get("phase") == "Green":
-            syntax = SYNTAX_FAILURE.match((state.get("execution") or {}).get("log", ""))
+        execution = state.get("execution") or {}
+        if state.get("phase") == "Green" and execution.get("outcome") == "failed":
+            syntax = SYNTAX_FAILURE.match(execution.get("log", ""))
             if syntax and syntax[1] == "implementation" and syntax[2] in paths:
                 paths = [syntax[2]]
+            elif execution.get("command") == STYLELINT_COMMAND:
+                stylesheet = execution.get("stylesheet")
+                paths = ([stylesheet] if stylesheet in paths else
+                         [path for path in paths if path.lower().endswith(".css")] or paths)
+            elif execution.get("testFile"):
+                paths = [path for path in paths if not path.lower().endswith(".css")] or paths
         await self.generate_files(
             state, "code", AgentRole.CODER, paths, Coder(self.runtime).implement,
         )
@@ -532,13 +552,27 @@ class TDDRun:
         feature = state["features"][state["index"]]
         start = state.get("file_index", 0)
         for index, path in enumerate(paths[start:], start=start):
-            if index != start:
-                self.save_checkpoint(step, {**state, "file_index": index})
-            task = self.file_input(state, files, feature, path)
-            await generate(
-                task, apply_output=partial(self.write_output, files, path),
-                task_record=self.task_record(state),
-            )
+            checkpoint = {**state, "file_index": index}
+            while True:
+                self.save_checkpoint(step, checkpoint)
+                attempt = {**checkpoint}
+                rejected = checkpoint.get("rejected_stylesheet") or {}
+                if rejected.get("stylesheet") == path:
+                    attempt["execution"] = rejected
+                try:
+                    await generate(
+                        self.file_input(attempt, files, feature, path),
+                        apply_output=partial(self.write_output, files, path, attempt),
+                        task_record=self.task_record(attempt),
+                    )
+                    break
+                except RejectedStylesheet as error:
+                    # The original file remains in place. Retry this target, then continue the planned files.
+                    assessment = await self.assess({**attempt, "execution": error.execution}, "Green")
+                    checkpoint.update(assessment=assessment["assessment"], rejected_stylesheet=error.execution)
+                    if assessment["route"] != "code":
+                        self.save_checkpoint(step, checkpoint)
+                        raise WorkflowBlock(assessment["assessment"]["reason"]) from None
 
     def file_input(self, state, files, feature, target_path):
         task = self.feature_input(state)
@@ -586,7 +620,7 @@ class TDDRun:
         if execution := state.get("execution"):
             task["execution"] = {
                 key: execution[key] for key in
-                ("testFile", "passedTestFiles", "command", "outcome", "exitCode", "timedOut", "passed", "failed", "log")
+                ("testFile", "stylesheet", "passedTestFiles", "command", "outcome", "exitCode", "timedOut", "passed", "failed", "log")
                 if key in execution
             }
             if execution.get("regression"):
@@ -597,7 +631,13 @@ class TDDRun:
             task["clarification"] = state["clarification"]
         return task
 
-    def write_output(self, files, path, result, written_paths):
+    async def write_output(self, files, path, state, result, written_paths):
+        if path.lower().endswith(".css"):
+            check = await run_stylelint(self.storage, self.ctx, [path], candidate=result.content)
+            self.storage.record_checks(self.ctx, check, feature_number=state["index"] + 1,
+                                       phase="Before write", scope="CSS")
+            if check.outcome != "passed":
+                raise RejectedStylesheet({**check.to_json(), "stylesheet": path})
         try:
             files.write_file(path, result.content)
         except (OSError, ValueError) as error:
@@ -666,7 +706,7 @@ class TDDRun:
 
     async def code(self, state: State) -> dict:
         await self.run_step("code", state, self.implement)
-        return {"phase": "Green", "resume_node": "", "file_index": 0}
+        return {"phase": "Green", "resume_node": "", "file_index": 0, "rejected_stylesheet": {}}
 
     async def verify(self, state: State) -> Command[Literal["tests", "code", "plan", "__end__"]]:
         step = state.get("resume_node")

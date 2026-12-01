@@ -288,8 +288,11 @@ def test_css_only_feature_uses_stylelint_and_routes_invalid_css_to_coder(setting
     async def fake_install(*_args, **_kwargs):
         return "Stylelint available in this routing test."
 
-    async def fake_stylelint(project, _args, _timeout):
-        content = (project / "styles.css").read_text()
+    async def fake_stylelint(project, _args, _timeout, *, stdin=None):
+        stored = (project / "styles.css").read_text()
+        if stdin is not None:
+            assert stored == "/* starter */", "a candidate must not replace the served stylesheet before validation"
+        content = stdin.read().decode() if stdin is not None else stored
         return (1, False, "styles.css:1:1 Unknown word") if content.startswith("export ") else (0, False, "CSS passed Stylelint.")
 
     monkeypatch.setattr("ai_coder.orchestration.tdd.install_approved_packages", fake_install)
@@ -309,7 +312,10 @@ def test_css_only_feature_uses_stylelint_and_routes_invalid_css_to_coder(setting
             assert task["target"]["path"] == "styles.css"
             assert task["tests"] == []
             assert task["feature"]["cssFiles"] == ["styles.css"]
+            assert task["target"]["content"] == "/* starter */"
             author_calls.append("coder")
+            if len(author_calls) == 2:
+                assert "Unknown word" in task["execution"]["log"]
             content = "export const bad = true;" if author_calls == ["coder"] else "form { display: flex; }"
             response.candidates[0].content.parts[0].text = json.dumps({"content": content})
         return response
@@ -328,11 +334,30 @@ def test_css_only_feature_uses_stylelint_and_routes_invalid_css_to_coder(setting
         checks = storage.list_check_executions(RunContext(ws.id, run.id))
         assert result.status == "completed", result.error
         assert result.repair_count == 1
-        assert [c.command for c in checks] == [STYLELINT_COMMAND] * 4
-        assert [(c.passed, c.failed) for c in checks] == [(1, 0), (0, 1), (1, 0), (1, 0)]
+        assert [c.command for c in checks] == [STYLELINT_COMMAND] * 5
+        assert [(c.passed, c.failed) for c in checks] == [(1, 0), (0, 1), (1, 0), (1, 0), (1, 0)]
         assert "Unknown word" in checks[1].log
         assert author_calls == ["coder", "coder"]
+        assert (project / "styles.css").read_text() == "form { display: flex; }"
         assert not (project / "package.json").exists()
+
+
+@pytest.mark.parametrize(("execution", "expected"), [
+    ({"command": "Node check", "testFile": "test/playlist.test.js", "outcome": "failed"}, ["app.js"]),
+    ({"command": STYLELINT_COMMAND, "stylesheet": "theme.css", "outcome": "failed"}, ["theme.css"]),
+])
+def test_green_repair_scopes_code_and_stylesheet_failures(execution, expected):
+    run = object.__new__(TDDRun)
+    run.runtime = None
+    run.prepare_test_environment = AsyncMock()
+    run.generate_files = AsyncMock()
+    state = {"index": 0, "phase": "Green", "execution": execution, "features": [
+        {"implementationFiles": ["app.js", "styles.css", "theme.css"]},
+    ]}
+
+    asyncio.run(run.implement(state))
+
+    assert run.generate_files.await_args.args[3] == expected
 
 
 def test_red_node_esm_missing_implementation_routes_to_coder(settings, monkeypatch, tmp_path):

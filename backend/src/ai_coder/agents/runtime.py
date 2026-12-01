@@ -5,6 +5,7 @@
 import asyncio
 import json
 from dataclasses import dataclass
+from inspect import isawaitable
 
 from langchain.agents import create_agent
 from langchain.agents.structured_output import ProviderStrategy, StructuredOutputError
@@ -182,7 +183,9 @@ class AgentRuntime:
             if validate_output is not None:
                 validate_output(output)
             if apply_output is not None:
-                apply_output(output, written_paths)
+                applied = apply_output(output, written_paths)
+                if isawaitable(applied):
+                    await applied
         except (Exception, asyncio.CancelledError) as error:
             if record_task:
                 self._record_failure(role, error, written_paths)

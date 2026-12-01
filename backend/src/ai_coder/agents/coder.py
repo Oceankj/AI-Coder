@@ -16,6 +16,7 @@ class Coder:
 
     async def implement(self, task, *, apply_output, task_record=None):
         can_read_omissions = has_omitted_file_context(task)
+        stylesheet = task.get("target", {}).get("path", "").lower().endswith(".css")
         await self.runtime.execute(
             AgentRole.CODER, self.SYSTEM_PROMPT, task,
             instructions="Coder. Return the complete content of target.path only. Implement its part of "
@@ -28,6 +29,8 @@ class Coder:
             "named by feature.publicInterface from root app.js, importing or re-exporting them "
             "from feature modules as needed, so tests can call them through loaded.app. "
             "testPackages are for tests only."
+            + (" For this stylesheet target, return CSS only. Use related scripts and HTML only to identify selectors."
+               if stylesheet else "")
             + (" Use readFile only for essential files marked omitted." if can_read_omissions else ""),
             stage="Coder", use_file_tools=can_read_omissions, schema=FileContent,
             apply_output=apply_output, task_record=task_record,
