@@ -27,6 +27,7 @@ from ai_coder.workspaces.browser import (
     seed_browser_project, seed_test_loader,
 )
 from ai_coder.workspaces.checks import IMPORT_SCOPE_CHECK, SYNTAX_FAILURE, run_checks
+from ai_coder.workspaces.contract_checks import harness_violations, missing_exports, undeclared_calls
 from ai_coder.workspaces.style_checks import STYLELINT_COMMAND, STYLELINT_VERSION, run_stylelint
 from ai_coder.workspaces.environment import (
     BROWSER_TEST_PACKAGES, PackageInstallError, PackageRequested, missing_npm_package, install_approved_packages,
@@ -52,6 +53,7 @@ def planner_feature_input(feature: dict) -> dict:
         "implementationFiles": feature.get("implementationFiles", []),
         "relatedFiles": feature.get("relatedFiles", []),
         "publicInterface": feature.get("publicInterface"),
+        "exports": feature.get("exports", []),
     }
 # Each feature or repair may visit several graph nodes; leave room for routing and reporting.
 GRAPH_STEPS_PER_FEATURE_OR_REPAIR = 12
@@ -383,6 +385,47 @@ class TDDRun:
             return project_path
         return None
 
+    async def contract_assessment(self, state: State, phase: Phase) -> tuple[Assessment, bool] | None:
+        """Decide who must change a failed test run from the feature contract, without a model call.
+
+        Returns (assessment, harness_repair), or None when the evidence is not
+        unambiguous and the Tester should diagnose. See workspaces/contract_checks.py.
+        """
+        check = state["execution"]
+        test_file = check.get("testFile")
+        if check["outcome"] != "failed" or check["timedOut"] or not test_file:
+            return None
+        if (self.test_packages or self.fixed_test_packages(state)).get("jsdom"):
+            try:
+                source = FileTools(ToolScope(self.storage, self.ctx, AgentRole.TESTER)).read_file(test_file)
+            except (OSError, ValueError):
+                source = ""
+            if violations := harness_violations(source):
+                # Like a loader contract error: Tester fixes its own harness outside the repair budget.
+                return Assessment(
+                    decision=Decision.TEST_INVALID,
+                    reason=f"{test_file} breaks the DOM test loader rules: {'; '.join(violations)}.",
+                ), True
+        exports = state["features"][state["index"]].get("exports") or []
+        if not exports:
+            return None
+        if phase == "Green":
+            missing = await missing_exports(self.storage.project_dir(self.ctx).resolve(), exports)
+            if missing:
+                return Assessment(
+                    decision=Decision.IMPLEMENTATION_DEFECT,
+                    reason=f"Declared exports are missing: {', '.join(missing)}. "
+                           "Export each name exactly as feature.exports declares it.",
+                ), False
+        if undeclared := undeclared_calls(check.get("log", ""), exports):
+            declared = ", ".join(f"{item['module']}: {item['name']}" for item in exports)
+            return Assessment(
+                decision=Decision.TEST_INVALID,
+                reason=f"{test_file} calls {', '.join(undeclared)}, which feature.exports does not declare "
+                       f"({declared}). Call only the declared exports.",
+            ), False
+        return None
+
     @staticmethod
     def upcoming_implementation_files(state: State) -> set[str]:
         available = {
@@ -441,6 +484,8 @@ class TDDRun:
                 decision=Decision.EXPECTED_FAILURE if phase == "Red" else Decision.IMPLEMENTATION_DEFECT,
                 reason=f"The required implementation module {missing} has not been created.",
             )
+        elif contract := await self.contract_assessment(state, phase):
+            assessment, viability_repair = contract
         else:
             task = {**self.feature_input(state), "execution": check, "clarification": state.get("clarification")}
             if unavailable := self.upcoming_implementation_files(state):

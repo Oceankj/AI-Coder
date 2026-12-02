@@ -298,3 +298,33 @@ def test_node_timeout_includes_wait_after_output_closes(storage, context, tmp_pa
     write(storage, context, "test.test.js", "// test")
     result = asyncio.run(asyncio.wait_for(run_project_checks(storage, context, timeout_seconds=.1), 2))
     assert result.timed_out and result.exit_code is None
+
+
+@pytest.mark.parametrize(("label", "loader"), [
+    ("static import", 'import { later } from "./later.js";\n'),
+    ("dynamic import", 'const load = () => import("./later.js");\n'),
+    ("require", 'const load = () => require("./later.js");\n'),
+])
+def test_import_scope_check_finds_literal_loads_of_later_files(storage, context, label, loader):
+    """A test that loads a later feature's file is stopped before it runs, however it loads it."""
+    write(storage, context, "add.test.js", TEST_HEADER + loader + 'test("adds", () => assert.equal(1, 1));\n')
+    result = asyncio.run(run_project_checks(
+        storage, context, test_file="add.test.js", unavailable_imports=["later.js"],
+    ))
+    assert result.command == "Static test import check", label
+    assert "add.test.js imports later.js" in result.log
+
+
+def test_import_scope_check_ignores_computed_and_available_paths(storage, context):
+    """Computed specifiers and files that already belong to this feature still run normally."""
+    write(storage, context, "add.test.js", TEST_HEADER + (
+        'const name = "later";\n'
+        'const load = () => import(`./${name}.js`);\n'
+        'import { add } from "./playlist.js";\n'
+        'test("adds", () => assert.equal(add(1, 2), 3));\n'
+    ))
+    result = asyncio.run(run_project_checks(
+        storage, context, test_file="add.test.js", unavailable_imports=["later.js"],
+    ))
+    assert result.command != "Static test import check"
+    assert result.outcome == "passed"

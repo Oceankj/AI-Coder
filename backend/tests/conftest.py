@@ -12,9 +12,18 @@ from ai_coder.main import create_app
 
 @pytest.fixture
 def browser_test_install(monkeypatch):
-    """Stub npm in graph tests that plan browser files."""
+    """Stub npm in graph tests that plan browser files.
+
+    The browser starter creates styles.css, so the workflow also provisions
+    Stylelint. npm is stubbed, so the package is never installed; the CSS
+    check is stubbed to pass. Tests of Stylelint routing replace it themselves.
+    """
     install = AsyncMock(return_value="Workspace npm dependencies installed.")
     monkeypatch.setattr("ai_coder.orchestration.tdd.install_approved_packages", install)
+    monkeypatch.setattr(
+        "ai_coder.workspaces.style_checks._run_command",
+        AsyncMock(return_value=(0, False, "CSS passed Stylelint.")),
+    )
     return install
 
 

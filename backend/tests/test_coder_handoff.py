@@ -14,7 +14,7 @@ from google.genai.models import AsyncModels
 
 from scripted_gemini import structured_gemini, ScriptedGemini, fixture_prompt, planned_feature
 from ai_coder.agents.planning_context import MAX_SAMPLE_CHARS, _snippets
-from ai_coder.agents.tester import Tester as RoleTester
+from ai_coder.agents.tester import Assessment, Decision, Tester as RoleTester
 from ai_coder.main import create_app
 from ai_coder.models import AgentRole, RunContext
 from ai_coder.agents.runtime import AgentExecutionError
@@ -26,6 +26,10 @@ from ai_coder.orchestration.tdd import MAX_FILE_CONTEXT_CHARS, TDDRun, WorkflowB
 from ai_coder.storage.repository import FileStorage
 from ai_coder.workspaces.checks import IMPORT_SCOPE_CHECK
 from ai_coder.workspaces.environment import BROWSER_TEST_PACKAGES
+from ai_coder.workspaces.style_checks import STYLELINT_VERSION
+
+# The browser starter creates styles.css, so Stylelint joins the DOM test packages.
+STARTER_TEST_PACKAGES = {**BROWSER_TEST_PACKAGES, "stylelint": STYLELINT_VERSION}
 
 
 @pytest.fixture
@@ -188,6 +192,94 @@ def test_static_import_from_later_feature_returns_to_tester(
     assert result["assessment"]["decision"] == "test_invalid"
     assert f"{test_file} imports app.js, which is assigned to a later feature" in result["assessment"]["reason"]
     assert coder_run.run_record().repair_count == 1
+    diagnose.assert_not_awaited()
+
+
+def contract_state(test_file, exports):
+    feature = planned_feature("Mixer", tests=[test_file], implementation=["app.js"])
+    feature["exports"] = exports
+    return {"spec": "Mix playlists.", "index": 0, "features": [feature]}
+
+
+def write_project(coder_run, files):
+    project = coder_run.storage.project_dir(coder_run.ctx)
+    for path, source in {"package.json": '{"type": "module"}\n', **files}.items():
+        (project / path).write_text(source)
+
+
+ESM_TEST = (
+    "import test from 'node:test';\nimport assert from 'node:assert/strict';\n"
+    "import {{ {name} }} from './app.js';\n"
+    "test('mixes', () => assert.deepEqual({name}([]), []));\n"
+)
+GENERATE = [{"module": "app.js", "name": "generatePlaylist", "signature": "(songs) -> Song[]"}]
+
+
+@pytest.mark.parametrize(("phase", "app", "called", "route", "decision", "reason"), [
+    # Coder did not export the declared name: implementation must change.
+    ("Green", "export const mixPlaylist = s => s;\n", "generatePlaylist",
+     "code", "implementation_defect", "Declared exports are missing: app.js: generatePlaylist"),
+    # The implementation follows the contract; the test calls an undeclared name.
+    ("Green", "export const generatePlaylist = s => s;\n", "mixSongs",
+     "tests", "test_invalid", "calls mixSongs, which feature.exports does not declare"),
+    # Before implementation, a call to an undeclared name already shows the test is wrong.
+    ("Red", "export const init = () => {};\n", "mixSongs",
+     "tests", "test_invalid", "calls mixSongs, which feature.exports does not declare"),
+])
+def test_contract_routes_failures_without_model_diagnosis(
+    coder_run, monkeypatch, phase, app, called, route, decision, reason,
+):
+    test_file = "mixer.test.js"
+    write_project(coder_run, {"app.js": app, test_file: ESM_TEST.format(name=called)})
+    state = contract_state(test_file, GENERATE)
+    diagnose = AsyncMock()
+    monkeypatch.setattr(RoleTester, "assess_execution", diagnose)
+
+    result = asyncio.run(coder_run.check(state, phase))
+    assert result["execution"]["outcome"] == "failed"
+    result = asyncio.run(coder_run.assess({**state, **result}, phase))
+
+    assert (result["route"], result["assessment"]["decision"]) == (route, decision)
+    assert reason in result["assessment"]["reason"]
+    diagnose.assert_not_awaited()
+
+
+def test_failure_matching_the_contract_still_gets_a_diagnosis(coder_run, monkeypatch):
+    # The declared name exists and the test calls it; only a model can judge the wrong value.
+    test_file = "mixer.test.js"
+    write_project(coder_run, {
+        "app.js": "export const generatePlaylist = s => [1];\n",
+        test_file: ESM_TEST.format(name="generatePlaylist"),
+    })
+    state = contract_state(test_file, GENERATE)
+    diagnose = AsyncMock(return_value=Assessment(decision=Decision.IMPLEMENTATION_DEFECT, reason="Wrong value."))
+    monkeypatch.setattr(RoleTester, "assess_execution", diagnose)
+    result = asyncio.run(coder_run.check(state, "Green"))
+    result = asyncio.run(coder_run.assess({**state, **result}, "Green"))
+    diagnose.assert_awaited_once()
+    assert (result["route"], result["assessment"]["reason"]) == ("code", "Wrong value.")
+
+
+def test_dom_test_breaking_loader_rules_returns_to_tester_outside_repair_budget(coder_run, monkeypatch):
+    test_file = "ui.test.js"
+    write_project(coder_run, {"app.js": "export function init(mount) {}\n", test_file: (
+        "const test = require('node:test');\nconst assert = require('node:assert/strict');\n"
+        "global.Event = class {};\n"
+        "test('clicks', () => assert.equal(1, 2));\n"
+    )})
+    (coder_run.storage.project_dir(coder_run.ctx) / "package.json").write_text("{}\n")
+    coder_run.test_packages = dict(BROWSER_TEST_PACKAGES)
+    state = contract_state(test_file, [])
+    diagnose = AsyncMock()
+    monkeypatch.setattr(RoleTester, "assess_execution", diagnose)
+
+    result = asyncio.run(coder_run.check(state, "Red"))
+    result = asyncio.run(coder_run.assess({**state, **result}, "Red"))
+
+    assert result["route"] == "tests"
+    assert "uses global.Event instead of loaded.window.Event" in result["assessment"]["reason"]
+    assert result["viability_repairs"] == {0: 1}
+    assert coder_run.run_record().repair_count == 0
     diagnose.assert_not_awaited()
 
 
@@ -357,7 +449,7 @@ def test_multiple_implementation_files_get_one_call_each(settings, monkeypatch, 
         if prompt.startswith("Tester author."):
             browser_test_install.assert_awaited_once()
             task = json.loads(kwargs["contents"][0].parts[0].text)
-            assert task["testPackages"] == BROWSER_TEST_PACKAGES
+            assert task["testPackages"] == STARTER_TEST_PACKAGES
             assert task["browserStarter"]["mount"] == "#app"
         if prompt.startswith("Coder."):
             task = json.loads(kwargs["contents"][0].parts[0].text)
@@ -388,7 +480,7 @@ def test_multiple_implementation_files_get_one_call_each(settings, monkeypatch, 
         result = storage.get_run(workspace.id, run.id)
         assert result.status == "completed", result.error
         browser_test_install.assert_awaited_once_with(
-            storage.project_dir(context), {}, test_packages=BROWSER_TEST_PACKAGES,
+            storage.project_dir(context), {}, test_packages=STARTER_TEST_PACKAGES,
             timeout_seconds=settings.setup_timeout_seconds,
         )
         assert storage.approved_packages(context) == {}
@@ -454,7 +546,7 @@ def test_browser_starter_follows_the_plan_and_preserves_workspace_files(
         starter_events = [event for event in storage.list_events(context) if event.type == "starter_created"]
         if scenario == "new_browser":
             assert list(tester_inputs[0]["browserStarter"]["files"]) == ["styles.css", "app.js", "index.html"]
-            assert tester_inputs[0]["testPackages"] == BROWSER_TEST_PACKAGES
+            assert tester_inputs[0]["testPackages"] == STARTER_TEST_PACKAGES
             assert "import { init } from './app.js'" in (project / "index.html").read_text()
             assert (project / "styles.css").read_text() == "body { margin: 0; }"
             assert any(file["path"] == "index.html" for file in coder_inputs[0]["relatedFiles"])

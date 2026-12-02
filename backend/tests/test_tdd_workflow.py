@@ -24,6 +24,8 @@ from ai_coder.main import create_app
 from ai_coder.agents.tester import Assessment, Decision, Tester as RoleTester
 from ai_coder.agents.runtime import AgentExecutionError
 from ai_coder.orchestration.tdd import TDDRun, planner_feature_input
+from pydantic import ValidationError
+
 from ai_coder.agents.planner import Feature, Plan, _validate_plan
 from ai_coder.models import RunContext
 from ai_coder.workspaces.style_checks import STYLELINT_COMMAND
@@ -112,6 +114,45 @@ def test_planner_rejects_css_check_without_an_available_file():
     })
     with pytest.raises(AgentExecutionError, match="must exist or be created"):
         _validate_plan(plan, limit=4, pending_count=None, existing_files=())
+
+
+def exports_plan(*features):
+    return Plan.model_validate({"spec": "Mix playlists", "features": [
+        {"title": f"Feature {number}", "criteria": ["Works"],
+         "checks": {"testFiles": [f"test/f{number}.test.js"], "stylesheets": []},
+         "implementationFiles": files, "exports": exports}
+        for number, (files, exports) in enumerate(features, start=1)
+    ]})
+
+
+def export(module, name="generatePlaylist"):
+    return {"module": module, "name": name, "signature": "(songs) -> Song[]"}
+
+
+def test_planner_exports_may_name_this_earlier_or_existing_modules():
+    plan = exports_plan(
+        (["src/mixer.js"], [export("src/mixer.js")]),
+        (["src/store.js"], [export("src/mixer.js"), export("src/store.js", "savePlaylist"), export("lib/util.js", "helper")]),
+    )
+    _validate_plan(plan, limit=4, pending_count=None, existing_files=("lib/util.js",))
+    handoff = plan.features[1].to_handoff()
+    assert handoff["exports"][1] == {"module": "src/store.js", "name": "savePlaylist", "signature": "(songs) -> Song[]"}
+
+
+@pytest.mark.parametrize(("features", "message"), [
+    # A later feature's module does not exist when this feature is tested.
+    ([(["src/mixer.js"], [export("src/store.js")]), (["src/store.js"], [])], "must exist or be an implementation file"),
+    ([(["src/mixer.js"], [export("src/mixer.js"), export("src/mixer.js")])], "must be unique"),
+    ([(["src/mixer.js"], [export("../outside.js")])], "exports.module"),
+])
+def test_planner_rejects_invalid_exports(features, message):
+    with pytest.raises(AgentExecutionError, match=message):
+        _validate_plan(exports_plan(*features), limit=4, pending_count=None, existing_files=())
+
+
+def test_planner_export_names_must_be_identifiers():
+    with pytest.raises(ValidationError):
+        exports_plan((["src/mixer.js"], [export("src/mixer.js", "generate playlist")]))
 
 
 @pytest.mark.parametrize("plans_entry_page", [False, True])

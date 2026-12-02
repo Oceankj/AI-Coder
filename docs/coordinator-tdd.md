@@ -97,6 +97,26 @@ Both phases of the verify node check the same planned files in order, stopping a
 
 If the project suite fails in a test owned by an earlier completed feature, or in an existing workspace test that passed an earlier full-suite check, the workflow gives Tester the failing test and runner result for Green diagnosis. An implementation defect routes to the current feature's Coder with both current tests and the failing regression test; it consumes a normal repair round. After the write, the workflow reruns current tests and the full suite. A test or harness defect, an unlocated suite failure, a timeout, or a failure without a passing baseline still pauses for review. The regression diagnosis checkpoint preserves this evidence across provider interruptions.
 
+## Feature contract checks
+
+Planner lists the functions each feature's tests call in `exports`, for example:
+
+```json
+{
+  "exports": [
+    {"module": "app.js", "name": "generatePlaylist", "signature": "(songs, options) -> Song[]"}
+  ]
+}
+```
+
+Each module must already exist or be an implementation file of that feature or an earlier one, and each module and name pair is unique per feature. Tester calls only these names and Coder exports them. When a Red or Green check fails, `contract_assessment` in `orchestration/tdd.py` decides who must change before any model diagnosis (`workspaces/contract_checks.py`):
+
+- Green, and a declared module parses as an ES module without a declared name: implementation defect, routed to Coder with the missing `module: name` list. Node links the module graph to read export names, including local re-exports, without evaluating any module.
+- Red or Green, and the runner reports a call to an undeclared name (`does not provide an export named 'x'` or `app.x is not a function`): test invalid, routed to Tester with the declared names.
+- A browser project's failed test breaks the fixed DOM loader rules (`import.meta`, a static `import`, `global.Event`, `global.localStorage`, assigning `global.navigator`, or `closeApp()` without the loaded object): test invalid, routed to Tester outside the repair budget, within the same two harness rewrites per feature as a loader contract error.
+
+These checks answer only on unambiguous evidence. CommonJS modules, modules with no exports, modules that import npm packages, and any other failure still go to Tester diagnosis. The import scope check also finds literal `import('./x.js')` and `require('./x.js')` loads of files assigned to a later feature; computed specifiers still run normally.
+
 An absent project JavaScript module identified by the runner is routed deterministically to Coder when it matches the specified module paths (or no paths were specified). Red treats this as expected failure; Green treats it as an implementation defect. Imports outside the project, npm packages, test files, and paths conflicting with an explicitly specified module remain outside this shortcut. Other failures still use Tester diagnosis. Completion relies on Planner's criteria and Tester's executable coverage.
 
 When a test run reports SyntaxError, the executor performs up to ten seconds of `node --check` on the implicated JavaScript files. It selects the ES module parser explicitly when the loader identifies the module. If a compiler error has no source location, the fallback also checks CommonJS before assigning the error to a typeless `.js` file. A verified syntax failure in the scoped test goes straight to Tester. A verified syntax failure in an implementation file goes straight to Coder, targeting just that file during Green repair. These paths skip the model diagnosis. If syntax attribution is unavailable, the original failure is retained for diagnosis.
@@ -109,7 +129,7 @@ Repair budget is per feature and global: at most four repair rounds per feature 
 
 Use Node.js 22.13+ for the runner. Install the backend dependencies, start both services with MSW disabled, select a workspace, and configure the selected provider in the chat panel. A small development request is “Implement a CommonJS module that exports add(a, b). It must add two integers.” Progress and the final Coordinator report appear in that conversation. A blocked run accepts clarification in the same chat.
 
-Before executing a scoped test, the runner parses its static ES module imports when later features have pending implementation targets. A direct local import of a file assigned only to a later feature produces a static import check result. The workflow uses it to route the affected test file back to Tester within the existing repair limit. Dynamic imports and CommonJS `require` calls still use normal test execution and diagnosis.
+Before executing a scoped test, the runner parses its static ES module imports when later features have pending implementation targets. A direct local import of a file assigned only to a later feature produces a static import check result. The workflow uses it to route the affected test file back to Tester within the existing repair limit. Literal `import()` and `require()` paths are checked the same way; computed specifiers still use normal test execution and diagnosis.
 
 Planner lists CSS files in `checks.stylesheets` for the workflow's fixed Stylelint check. For example:
 

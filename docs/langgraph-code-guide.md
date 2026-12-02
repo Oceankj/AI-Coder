@@ -387,7 +387,7 @@ Follow `code(state)` → `implement(state)` → `generate_files` →
 from the workspace within an 18,000-character budget. Target content is null
 when the file does not yet exist. Files above the remaining budget are marked
 for fall-back reads. Test authors receive existing test context and the public
-interfaces from the feature's `publicInterface` and spec. Coder receives the feature's actual test contents and
+interfaces from the feature's `publicInterface`, `exports` and spec. Coder receives the feature's actual test contents and
 the latest runner evidence. Both roles can request an approved extra package.
 
 `generate_files` opens one `AgentMCPClient` for the authoring role and step.

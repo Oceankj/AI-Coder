@@ -28,6 +28,7 @@ class Coder:
             "init(mount) does not return a public service object. Export other public functions "
             "named by feature.publicInterface from root app.js, importing or re-exporting them "
             "from feature modules as needed, so tests can call them through loaded.app. "
+            "When feature.exports names target.path as a module, export each of those names from it. "
             "testPackages are for tests only."
             + (" For this stylesheet target, return CSS only. Use related scripts and HTML only to identify selectors."
                if stylesheet else "")

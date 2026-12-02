@@ -31,7 +31,7 @@ def test_plan_provider_schema_matches_check_requirements(checks, valid):
     plan = {"spec": "Show the output.", "browserApp": True, "features": [{
         "title": "Output", "criteria": ["Output is visible."], "checks": checks,
         "implementationFiles": ["app.js"], "relatedFiles": None,
-        "publicInterface": None,
+        "publicInterface": None, "exports": None,
     }]}
     assert Draft202012Validator(request.schema).is_valid(plan) is valid
     if valid:

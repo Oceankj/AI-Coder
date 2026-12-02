@@ -62,7 +62,7 @@ def planned_feature(title="Addition", criteria=None, *, tests=None, implementati
     return {
         "title": title, "criteria": criteria or ["add(1,2) returns 3"],
         "testFiles": tests or ["add.test.js"], "implementationFiles": implementation or ["add.cjs"],
-        "relatedFiles": [],
+        "relatedFiles": [], "exports": [],
     }
 
 

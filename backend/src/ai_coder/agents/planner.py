@@ -30,6 +30,16 @@ class FeatureChecks(BaseModel):
     stylesheets: list[StylesheetPath] = Field(description="Local CSS files checked by Stylelint.")
 
 
+class ExportSpec(BaseModel):
+    """One public function in the feature contract that tests call and Coder must export."""
+
+    model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
+
+    module: NonBlankText = Field(description="Project-relative module that exports the name, such as app.js.")
+    name: str = Field(pattern=r"^[A-Za-z_$][\w$]*$", description="Exact exported JavaScript identifier.")
+    signature: NonBlankText = Field(description="Parameters and return value, such as (songs, options) -> Song[].")
+
+
 class Feature(BaseModel):
     model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
 
@@ -45,6 +55,10 @@ class Feature(BaseModel):
     publicInterface: NonBlankText | None = Field(
         default=None,
         description="Public exports, signatures or DOM selectors this feature reads, preserves or adds.",
+    )
+    exports: list[ExportSpec] = Field(
+        default_factory=list,
+        description="Every function this feature's tests call, with the exact name and module that exports it.",
     )
 
     @property
@@ -98,6 +112,19 @@ def _validate_plan(plan: Plan, *, limit: int, pending_count: int | None, existin
     if plan.is_browser_app and "index.html" not in existing_files:
         available_css.update(BROWSER_STARTER_FILES)
     for feature in plan.features:
+        # available_css holds existing files plus this and earlier features' targets.
+        exported_modules = available_css | set(feature.implementationFiles)
+        declared = set()
+        for item in feature.exports:
+            module = _plan_path(item.module, "exports.module")
+            if module not in exported_modules:
+                raise AgentExecutionError(
+                    f"Planner exports module {module!r} must exist or be an implementation file "
+                    "of this feature or an earlier feature."
+                )
+            if (module, item.name) in declared:
+                raise AgentExecutionError("Planner exports must be unique per feature.")
+            declared.add((module, item.name))
         test_files = feature.checks.testFiles
         if not (test_files or feature.has_css_checks):
             raise AgentExecutionError(f"Planner feature {feature.title!r} requires at least one test or CSS file check.")
@@ -164,7 +191,10 @@ class Planner:
             "existing or earlier dependencies. Keep UI and behavior together if the same test needs both. "
             "Use files.snippets and files.referencedBy to inspect existing code and direct callers. Read more with readFile as needed. "
             "Reuse the actual source and test paths. Include dependencies in relatedFiles and record the relevant existing "
-            "exports or selectors in publicInterface for Tester. Use .cjs or .mjs only for implementation modules "
+            "exports or selectors in publicInterface for Tester. "
+            "List in exports every function the feature's tests call, with its exact name, the module that "
+            "exports it and its signature; Tester calls only these names and Coder must export them. "
+            "Use .cjs or .mjs only for implementation modules "
             "when an explicit format is needed. "
             "For browser UI set browserApp and specify DOM selectors, a callable initializer and storage keys when needed. "
             "Fill checks.testFiles for user interactions and other behavior. "
