@@ -17,12 +17,14 @@ to the generation system, not the generated application.
 | Boundary | Caller | Responsibility |
 | --- | --- | --- |
 | HTTP API | Frontend | Create/select workspaces, submit requirements, retrieve progress and generated outputs |
-| MCP tools | Planner, Coder, Tester via MCP clients | Exchange tasks/results, inspect/edit files, and execute build/test checks |
+| MCP tools | The workflow (writes) and Planner, Coder, Tester (`readFile` fallback) via `AgentMCPClient` | Inspect and save project files under role permissions; `runChecks` is exposed but the graph runs checks directly |
 | Internal services | Backend and agent runtime | Schedule agents, call LLMs, account for usage, persist state, manage workspaces, and package outputs |
 
 MCP exposes tools. In this design, agent-to-agent collaboration is indirect:
-one agent submits a result and the next agent retrieves it through the task
-store. The orchestrator chooses when each agent runs. The frontend uses HTTP;
+LangGraph passes one agent's validated result to the next agent's task and
+records both in the task store. Each returned file is saved through the
+authoring role's MCP server, and the next agent's task is built from those
+files. The orchestrator chooses when each agent runs. The frontend uses HTTP;
 it does not need an MCP client.
 
 ## Frontend HTTP API

@@ -47,9 +47,15 @@ function staticImports(source) {
 _FIND_UNAVAILABLE_IMPORT = _STATIC_IMPORTS_JS + r"""
 const { readFileSync } = require('node:fs');
 const { fileURLToPath, pathToFileURL } = require('node:url');
+// import('./x.js') and require('./x.js') with a literal path. Computed
+// specifiers cannot be resolved without running the test and stay with the runner.
+function literalLoads(source) {
+    return [...source.matchAll(/\b(?:import|require)\s*\(\s*(['"`])([^'"`$\n]+)\1\s*\)/g)].map(match => match[2]);
+}
 const [testFile, unavailableFiles] = process.argv.slice(1);
 const unavailable = new Set(JSON.parse(unavailableFiles));
-for (const specifier of staticImports(readFileSync(testFile, 'utf8'))) {
+const source = readFileSync(testFile, 'utf8');
+for (const specifier of [...staticImports(source), ...literalLoads(source)]) {
     if (!/^(?:\.\.?\/|\/|file:)/.test(specifier)) continue;
     let path;
     try {
@@ -97,7 +103,10 @@ for (const [path, source] of Object.entries(sources)) {
 
 
 async def _unavailable_test_import(project: Path, test_file: str, unavailable: Collection[str]) -> str | None:
-    """Parse static ESM imports without linking or executing workspace code."""
+    """Find a static import, or a literal import() or require(), of an unavailable file.
+
+    Parses the test without linking or executing workspace code.
+    """
     targets = {str(project / path): path for path in unavailable}
     code, _, output = await _run_command(project, [
         "--experimental-vm-modules", "--no-warnings", "--eval", _FIND_UNAVAILABLE_IMPORT,

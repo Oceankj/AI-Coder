@@ -19,6 +19,7 @@ from ai_coder.agents.tools import FileSnapshot
 from ai_coder.agents.tester import Assessment, Decision, Tester
 from ai_coder.llm.errors import LLMError
 from ai_coder.models import RUN_STOP_REQUESTED, AgentRole, TaskFeature
+from ai_coder.mcp.client import AgentMCPClient, MCPServerError
 from ai_coder.mcp.tools.files import FileTools
 from ai_coder.mcp.tools.scope import ToolScope
 from ai_coder.workspaces.browser import (
@@ -26,6 +27,7 @@ from ai_coder.workspaces.browser import (
     seed_browser_project, seed_test_loader,
 )
 from ai_coder.workspaces.checks import IMPORT_SCOPE_CHECK, SYNTAX_FAILURE, run_checks
+from ai_coder.workspaces.contract_checks import harness_violations, missing_exports, undeclared_calls
 from ai_coder.workspaces.style_checks import STYLELINT_COMMAND, STYLELINT_VERSION, run_stylelint
 from ai_coder.workspaces.environment import (
     BROWSER_TEST_PACKAGES, PackageInstallError, PackageRequested, missing_npm_package, install_approved_packages,
@@ -51,6 +53,7 @@ def planner_feature_input(feature: dict) -> dict:
         "implementationFiles": feature.get("implementationFiles", []),
         "relatedFiles": feature.get("relatedFiles", []),
         "publicInterface": feature.get("publicInterface"),
+        "exports": feature.get("exports", []),
     }
 # Each feature or repair may visit several graph nodes; leave room for routing and reporting.
 GRAPH_STEPS_PER_FEATURE_OR_REPAIR = 12
@@ -382,6 +385,47 @@ class TDDRun:
             return project_path
         return None
 
+    async def contract_assessment(self, state: State, phase: Phase) -> tuple[Assessment, bool] | None:
+        """Decide who must change a failed test run from the feature contract, without a model call.
+
+        Returns (assessment, harness_repair), or None when the evidence is not
+        unambiguous and the Tester should diagnose. See workspaces/contract_checks.py.
+        """
+        check = state["execution"]
+        test_file = check.get("testFile")
+        if check["outcome"] != "failed" or check["timedOut"] or not test_file:
+            return None
+        if (self.test_packages or self.fixed_test_packages(state)).get("jsdom"):
+            try:
+                source = FileTools(ToolScope(self.storage, self.ctx, AgentRole.TESTER)).read_file(test_file)
+            except (OSError, ValueError):
+                source = ""
+            if violations := harness_violations(source):
+                # Like a loader contract error: Tester fixes its own harness outside the repair budget.
+                return Assessment(
+                    decision=Decision.TEST_INVALID,
+                    reason=f"{test_file} breaks the DOM test loader rules: {'; '.join(violations)}.",
+                ), True
+        exports = state["features"][state["index"]].get("exports") or []
+        if not exports:
+            return None
+        if phase == "Green":
+            missing = await missing_exports(self.storage.project_dir(self.ctx).resolve(), exports)
+            if missing:
+                return Assessment(
+                    decision=Decision.IMPLEMENTATION_DEFECT,
+                    reason=f"Declared exports are missing: {', '.join(missing)}. "
+                           "Export each name exactly as feature.exports declares it.",
+                ), False
+        if undeclared := undeclared_calls(check.get("log", ""), exports):
+            declared = ", ".join(f"{item['module']}: {item['name']}" for item in exports)
+            return Assessment(
+                decision=Decision.TEST_INVALID,
+                reason=f"{test_file} calls {', '.join(undeclared)}, which feature.exports does not declare "
+                       f"({declared}). Call only the declared exports.",
+            ), False
+        return None
+
     @staticmethod
     def upcoming_implementation_files(state: State) -> set[str]:
         available = {
@@ -440,6 +484,8 @@ class TDDRun:
                 decision=Decision.EXPECTED_FAILURE if phase == "Red" else Decision.IMPLEMENTATION_DEFECT,
                 reason=f"The required implementation module {missing} has not been created.",
             )
+        elif contract := await self.contract_assessment(state, phase):
+            assessment, viability_repair = contract
         else:
             task = {**self.feature_input(state), "execution": check, "clarification": state.get("clarification")}
             if unavailable := self.upcoming_implementation_files(state):
@@ -548,7 +594,18 @@ class TDDRun:
         )
 
     async def generate_files(self, state, step, role, paths, generate):
+        # Each authoring step writes through the role's MCP server (one stdio
+        # subprocess for the step), so MCP applies the same path and role
+        # checks as an agent's own writeFile call. Task context is still read
+        # locally with the same role permissions.
         files = FileTools(ToolScope(self.storage, self.ctx, role))
+        try:
+            async with AgentMCPClient(self.settings.workspaces_root, self.ctx, role) as mcp:
+                await self._generate_files(state, step, files, mcp, paths, generate)
+        except MCPServerError as error:
+            raise WorkflowBlock(f"The {role.value} MCP server is unavailable.") from error
+
+    async def _generate_files(self, state, step, files, mcp, paths, generate):
         feature = state["features"][state["index"]]
         start = state.get("file_index", 0)
         for index, path in enumerate(paths[start:], start=start):
@@ -562,7 +619,7 @@ class TDDRun:
                 try:
                     await generate(
                         self.file_input(attempt, files, feature, path),
-                        apply_output=partial(self.write_output, files, path, attempt),
+                        apply_output=partial(self.write_output, mcp, path, attempt),
                         task_record=self.task_record(attempt),
                     )
                     break
@@ -631,19 +688,20 @@ class TDDRun:
             task["clarification"] = state["clarification"]
         return task
 
-    async def write_output(self, files, path, state, result, written_paths):
+    async def write_output(self, mcp, path, state, result, written_paths):
+        """Validate a returned file, then save it with the role's MCP writeFile tool."""
         if path.lower().endswith(".css"):
             check = await run_stylelint(self.storage, self.ctx, [path], candidate=result.content)
             self.storage.record_checks(self.ctx, check, feature_number=state["index"] + 1,
                                        phase="Before write", scope="CSS")
             if check.outcome != "passed":
                 raise RejectedStylesheet({**check.to_json(), "stylesheet": path})
-        try:
-            files.write_file(path, result.content)
-        except (OSError, ValueError) as error:
-            raise WorkflowBlock(f"Could not write planned file {path}.") from error
+        written = await mcp.call_tool("writeFile", {"path": path, "content": result.content})
+        if written.is_error:
+            # The MCP tool error names the path or permission rule, never file contents.
+            raise WorkflowBlock(f"Could not write planned file {path}: {written.text}")
         written_paths.append(path)
-        role = files.scope.role
+        role = mcp.role
         self.storage.append_event(self.ctx, "tool_result", f"{role.value} → writeFile: completed", role=role)
 
     def advance(self, state):

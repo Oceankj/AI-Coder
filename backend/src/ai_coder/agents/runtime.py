@@ -4,6 +4,7 @@
 
 import asyncio
 import json
+from contextlib import AsyncExitStack
 from dataclasses import dataclass
 from inspect import isawaitable
 
@@ -15,6 +16,7 @@ from pydantic import BaseModel, ValidationError
 from ai_coder.agents.gateway_model import GatewayModel
 from ai_coder.agents.tools import bounded_tools, file_read_tool
 from ai_coder.llm.errors import LLMError
+from ai_coder.mcp.client import AgentMCPClient
 from ai_coder.models import AgentRole, TaskFeature
 
 
@@ -159,18 +161,24 @@ class AgentRuntime:
             model = self.create_model(role)
             history = messages if messages is not None else _task_messages(payload, instructions)
             available = bounded_tools(tools or [], model.budget)
-            if use_file_tools:
-                available.append(file_read_tool(self.storage, self.context, role, model.budget))
 
             options = {}
             if schema is not None:
                 options["response_format"] = ProviderStrategy(schema, strict=True)
-            try:
-                state = await invoke(
-                    model, system_prompt, history, available, self.settings.agent_timeout_seconds, **options,
-                )
-            except StructuredOutputError as error:
-                raise AgentExecutionError(_structured_output_error(schema, error)) from None
+            async with AsyncExitStack() as stack:
+                if use_file_tools:
+                    # Workspace file reads go through this role's MCP server
+                    # (stdio subprocess); it stops when the conversation ends.
+                    mcp = await stack.enter_async_context(
+                        AgentMCPClient(self.settings.workspaces_root, self.context, role)
+                    )
+                    available.append(file_read_tool(mcp, model.budget))
+                try:
+                    state = await invoke(
+                        model, system_prompt, history, available, self.settings.agent_timeout_seconds, **options,
+                    )
+                except StructuredOutputError as error:
+                    raise AgentExecutionError(_structured_output_error(schema, error)) from None
 
             replies = state["messages"]
             if schema is None:

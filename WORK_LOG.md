@@ -13,6 +13,32 @@
 
 ### 已解決
 
+- **main（3a9c410）上有 5 個測試本來就失敗**（2026-12-02 發現，同日在 `feat/reliability-checks` 解決）
+  逐一回到之前的 commit 測試：`7ada84d` 全部通過，從 Ching 的 `c95b43a`（加入 Stylelint）開始失敗。不是產品程式的 bug，是測試沒有跟著更新：
+  - 瀏覽器 starter 會建 `styles.css`，流程因此要安裝 `stylelint`；但測試把 npm 安裝 stub 掉了，`stylelint` 根本沒裝，CSS 檢查失敗（4 個）。
+  - 另 1 個測試的預期套件清單少了 `stylelint`，斷言在腳本化的 Gemini 裡失敗，被誤報成「Could not reach Gemini」。
+  解法：`browser_test_install` fixture 也 stub Stylelint 的執行；預期套件改成 jsdom + stylelint。之後 524 個全部通過。
+
+- **Tester 和 Coder 因為名稱對不上而一直來回**（2026-12-02，`feat/reliability-checks`）
+  `publicInterface` 是自由文字，程式沒辦法判斷是測試寫錯還是程式寫錯，只能每次請 Tester 用模型診斷。
+  解法：Planner 多輸出結構化的 `exports`（模組、名稱、簽名）。測試失敗時，先用程式判斷，不呼叫模型：
+  - Green 時，模組少了宣告的 export → 給 Coder。
+  - 測試呼叫了沒宣告的名稱 → 給 Tester。
+  - 瀏覽器專案的測試違反 loadApp 的固定寫法（`import.meta`、靜態 `import`、`global.Event` 等）→ 給 Tester，不扣修理次數（每個 feature 最多 2 次）。
+  - import 範圍檢查補上 `import('…')` 和 `require('…')`。
+  無法確定的情況（CommonJS、沒有 export、import npm 套件）照舊交給 Tester 診斷。還沒用真的 Gemini 跑過，所以還不知道實際少了幾次來回。
+
+- **決定不調低 Gemini 的 temperature**（2026-12-02）
+  原本想調到 0～0.2。查證後發現 `gemini-flash-latest` 從 2026-05-19 起指向 Gemini 3.5 Flash，Google 對 Gemini 3 系列強烈建議維持預設 1.0，調低可能重複輸出或品質變差；3.6 Flash 甚至會忽略自訂值。所以維持預設，改用上面的程式檢查來提高穩定度。
+
+- **正式執行時 agent 完全沒經過 MCP**（2026-12-02 發現，同日在 `feat/mcp-file-io` 解決）
+  PR #12 之後，流程直接呼叫 Python 的 `FileTools` 寫檔，agent 的 `readFile` 也一樣，MCP server 只有測試在用。作業要求「Use MCP for agent communication」，`architecture.md` 也寫錯。
+  解法：
+  - 流程寫檔：每個 Tester/Coder 寫檔步驟開一個該角色的 MCP server，用 `writeFile` 存檔；被權限擋下時帶著 MCP 的錯誤訊息停下來，server 開不起來時停在這一步。
+  - agent 的 `readFile`：改成呼叫該角色 MCP server 的 `readFile`，只有開放檔案工具時才啟動 server。
+  - 還沒改：流程組 prompt 時讀檔、Planner 的檔案清單、診斷時讀測試，仍然在本機用同一套權限函式讀。
+  實測一個 MCP server 啟動約 0.3 秒、`writeFile` 約 3 毫秒。整套測試從 59 秒變 92 秒（模型是腳本化的，寫檔步驟很多）；實際執行時每個寫檔步驟只多約 0.3 秒。
+
 - **agent 沒有時間上限**（2026-11-19 發現，同日解決）
   agent 如果卡住，run 會永遠停在 `running`，同一個 workspace 之後的 run 也會一直排隊。
   解法：每個 agent 呼叫有時間上限（`AI_CODER_AGENT_TIMEOUT_SECONDS`，預設 10 分鐘）。超過時取消 agent、run 失敗、釋放 workspace。

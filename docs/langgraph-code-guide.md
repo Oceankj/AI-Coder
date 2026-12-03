@@ -301,8 +301,8 @@ Read these files by responsibility:
   responses. It has no recorder or usage-persistence responsibility. Only the
   existing `LLMGateway` and provider adapters perform provider calls.
 - `agents/tools.py`: provides structured file outputs and the bounded
-  `readFile` fallback. The workflow and fallback reuse the same role-scoped
-  file permissions as MCP.
+  `readFile` fallback. The fallback calls `readFile` on the role's MCP server;
+  `runtime.execute` opens that `AgentMCPClient` only when file tools are enabled.
 - `agents/runtime.py`: creates and executes one bounded conversation, parses the
   requested output and returns the result. A provider failure after file writes
   raises `AgentInterrupted` with the safe error and written paths. Scoped tasks
@@ -387,11 +387,13 @@ Follow `code(state)` → `implement(state)` → `generate_files` →
 from the workspace within an 18,000-character budget. Target content is null
 when the file does not yet exist. Files above the remaining budget are marked
 for fall-back reads. Test authors receive existing test context and the public
-interfaces from the feature's `publicInterface` and spec. Coder receives the feature's actual test contents and
+interfaces from the feature's `publicInterface`, `exports` and spec. Coder receives the feature's actual test contents and
 the latest runner evidence. Both roles can request an approved extra package.
 
-`write_output` validates the content and writes the single planned path through
-MCP file authorization. The workflow emits the refresh event and records the
+`generate_files` opens one `AgentMCPClient` for the authoring role and step.
+`write_output` validates the content and saves the single planned path with that
+server's `writeFile` tool. A refused write blocks the run with the MCP error
+text; a server that cannot start blocks the step. The workflow emits the refresh event and records the
 written path on that task. Task metadata
 remains separate from the model payload.
 

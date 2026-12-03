@@ -5,8 +5,7 @@
 from langchain_core.tools import StructuredTool, tool
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
-from ai_coder.mcp.tools.files import MAX_FILE_BYTES, FileTools
-from ai_coder.mcp.tools.scope import ToolScope
+from ai_coder.mcp.tools.files import MAX_FILE_BYTES
 from ai_coder.structured_types import NonBlankText
 
 
@@ -56,19 +55,20 @@ def bounded_tools(tools, budget):
     return [adapt(tool) for tool in tools]
 
 
-def file_read_tool(storage, context, role, budget):
-    files = FileTools(ToolScope(storage, context, role))
+def file_read_tool(mcp, budget):
+    """Expose the role's MCP readFile tool to the model.
+
+    `mcp` is an open AgentMCPClient bound to the agent's run and role, so the
+    read goes over stdio to that role's MCP server, which applies the path and
+    role permissions.
+    """
 
     @tool("readFile")
     async def read_file(path: NonBlankText) -> str:
         """Read essential context missing from the task through the role's file permissions."""
         budget.use_tool()
-        try:
-            content = files.read_file(path)
-        except (OSError, ValueError) as error:
-            budget.tool_result("readFile", failed=True)
-            return f"Tool error: {error}"
-        budget.tool_result("readFile", failed=False)
-        return content
+        result = await mcp.call_tool("readFile", {"path": path})
+        budget.tool_result("readFile", failed=result.is_error)
+        return f"Tool error: {result.text}" if result.is_error else result.text
 
     return read_file
